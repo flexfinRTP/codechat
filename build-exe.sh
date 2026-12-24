@@ -11,7 +11,10 @@ fi
 
 "$python" -m pip install -r requirements.txt pyinstaller >/dev/null
 if [[ "$(uname -s)" == "Linux" ]]; then
-  "$python" -m pip install 'pywebview[gtk]' >/dev/null || true
+  "$python" -m pip install PyQt6 PyQt6-WebEngine >/dev/null
+fi
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  "$python" -m pip install pillow >/dev/null
 fi
 "$python" -m PyInstaller --noconfirm --clean CodeChat.spec
 

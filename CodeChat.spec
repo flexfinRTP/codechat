@@ -28,7 +28,7 @@ if sys.platform == "win32":
 elif sys.platform == "darwin":
     hiddenimports += ["webview.platforms.cocoa"]
 else:
-    hiddenimports += ["webview.platforms.gtk", "gi"]
+    hiddenimports += ["webview.platforms.qt", "qtpy", "PyQt6"]
 
 a = Analysis(
     ["codechat_app.py"],

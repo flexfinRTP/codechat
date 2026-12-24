@@ -25,7 +25,7 @@ class PathTests(unittest.TestCase):
 
     def test_desktop_entry_selects_a_window_backend(self):
         from codechat_app import window_backend
-        self.assertIn(window_backend(), {"edgechromium", "cocoa", "gtk"})
+        self.assertIn(window_backend(), {"edgechromium", "cocoa", "qt"})
 
 
 class RuntimeControlTests(unittest.TestCase):

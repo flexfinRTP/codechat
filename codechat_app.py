@@ -70,7 +70,7 @@ def window_backend() -> str:
         return "edgechromium"
     if sys.platform == "darwin":
         return "cocoa"
-    return "gtk"
+    return "qt"
 
 
 def ensure_local_model() -> None:
