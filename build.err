@@ -1,0 +1,91 @@
+124 INFO: PyInstaller: 6.22.3, contrib hooks: 2026.11
+127 INFO: Python: 3.11.9
+174 INFO: Platform: Windows-10-10.0.26300-SP0
+177 INFO: Python environment: C:\Appdev\codechat\venv
+182 INFO: wrote C:\Appdev\codechat\CodeChat.spec
+195 INFO: Removing temporary files and cleaning cache in C:\Users\gaffn\AppData\Local\pyinstaller
+210 INFO: Module search paths (PYTHONPATH):
+['C:\\Appdev\\codechat',
+ 'C:\\Users\\gaffn\\AppData\\Local\\Programs\\Python\\Python311\\python311.zip',
+ 'C:\\Users\\gaffn\\AppData\\Local\\Programs\\Python\\Python311\\DLLs',
+ 'C:\\Users\\gaffn\\AppData\\Local\\Programs\\Python\\Python311\\Lib',
+ 'C:\\Users\\gaffn\\AppData\\Local\\Programs\\Python\\Python311',
+ 'C:\\Appdev\\codechat\\venv',
+ 'C:\\Appdev\\codechat\\venv\\Lib\\site-packages',
+ 'C:\\Appdev\\codechat']
+777 INFO: Appending 'datas' from .spec
+787 INFO: checking Analysis
+788 INFO: Building Analysis because Analysis-00.toc is non existent
+788 INFO: Looking for Python shared library...
+789 INFO: Using Python shared library: C:\Users\gaffn\AppData\Local\Programs\Python\Python311\python311.dll
+789 INFO: Running Analysis Analysis-00.toc
+790 INFO: Target bytecode optimization level: 0
+790 INFO: Initializing module dependency graph...
+792 INFO: Initializing module graph hook caches...
+826 INFO: Analyzing modules for base_library.zip ...
+2821 INFO: Processing standard module hook 'hook-heapq.py' from 'C:\\Appdev\\codechat\\venv\\Lib\\site-packages\\PyInstaller\\hooks'
+3049 INFO: Processing standard module hook 'hook-encodings.py' from 'C:\\Appdev\\codechat\\venv\\Lib\\site-packages\\PyInstaller\\hooks'
+7050 INFO: Processing standard module hook 'hook-math.py' from 'C:\\Appdev\\codechat\\venv\\Lib\\site-packages\\PyInstaller\\hooks'
+7360 INFO: Processing standard module hook 'hook-pickle.py' from 'C:\\Appdev\\codechat\\venv\\Lib\\site-packages\\PyInstaller\\hooks'
+11641 INFO: Caching module dependency graph...
+11724 INFO: Analyzing C:\Appdev\codechat\codechat_app.py
+11779 INFO: Processing standard module hook 'hook-webbrowser.py' from 'C:\\Appdev\\codechat\\venv\\Lib\\site-packages\\PyInstaller\\hooks'
+12059 INFO: Processing pre-safe-import-module hook 'hook-typing_extensions.py' from 'C:\\Appdev\\codechat\\venv\\Lib\\site-packages\\PyInstaller\\hooks\\pre_safe_import_module'
+12063 INFO: SetuptoolsInfo: initializing cached setuptools info...
+14291 INFO: Processing standard module hook 'hook-multiprocessing.util.py' from 'C:\\Appdev\\codechat\\venv\\Lib\\site-packages\\PyInstaller\\hooks'
+14785 INFO: Processing standard module hook 'hook-xml.py' from 'C:\\Appdev\\codechat\\venv\\Lib\\site-packages\\PyInstaller\\hooks'
+15406 INFO: Processing standard module hook 'hook-_ctypes.py' from 'C:\\Appdev\\codechat\\venv\\Lib\\site-packages\\PyInstaller\\hooks'
+16814 INFO: Processing standard module hook 'hook-jinja2.py' from 'C:\\Appdev\\codechat\\venv\\Lib\\site-packages\\_pyinstaller_hooks_contrib\\stdhooks'
+20161 INFO: Processing standard module hook 'hook-platform.py' from 'C:\\Appdev\\codechat\\venv\\Lib\\site-packages\\PyInstaller\\hooks'
+20583 INFO: Processing standard module hook 'hook-sysconfig.py' from 'C:\\Appdev\\codechat\\venv\\Lib\\site-packages\\PyInstaller\\hooks'
+21658 INFO: Processing standard module hook 'hook-difflib.py' from 'C:\\Appdev\\codechat\\venv\\Lib\\site-packages\\PyInstaller\\hooks'
+21833 INFO: Processing pre-safe-import-module hook 'hook-importlib_metadata.py' from 'C:\\Appdev\\codechat\\venv\\Lib\\site-packages\\PyInstaller\\hooks\\pre_safe_import_module'
+22874 INFO: Processing standard module hook 'hook-pydantic.py' from 'C:\\Appdev\\codechat\\venv\\Lib\\site-packages\\_pyinstaller_hooks_contrib\\stdhooks'
+C:\Appdev\codechat\venv\Lib\site-packages\pydantic\experimental\__init__.py:7: PydanticExperimentalWarning: This module is experimental, its contents are subject to change and deprecation.
+  warnings.warn(
+25382 INFO: Processing standard module hook 'hook-zoneinfo.py' from 'C:\\Appdev\\codechat\\venv\\Lib\\site-packages\\_pyinstaller_hooks_contrib\\stdhooks'
+28222 INFO: Processing standard module hook 'hook-certifi.py' from 'C:\\Appdev\\codechat\\venv\\Lib\\site-packages\\_pyinstaller_hooks_contrib\\stdhooks'
+28489 INFO: Processing standard module hook 'hook-anyio.py' from 'C:\\Appdev\\codechat\\venv\\Lib\\site-packages\\_pyinstaller_hooks_contrib\\stdhooks'
+38454 INFO: Processing standard module hook 'hook-urllib3.py' from 'C:\\Appdev\\codechat\\venv\\Lib\\site-packages\\_pyinstaller_hooks_contrib\\stdhooks'
+38547 INFO: Processing pre-safe-import-module hook 'hook-urllib3.packages.six.moves.py' from 'C:\\Appdev\\codechat\\venv\\Lib\\site-packages\\PyInstaller\\hooks\\pre_safe_import_module'
+39513 INFO: Processing standard module hook 'hook-charset_normalizer.py' from 'C:\\Appdev\\codechat\\venv\\Lib\\site-packages\\_pyinstaller_hooks_contrib\\stdhooks'
+40331 INFO: Processing standard module hook 'hook-sqlite3.py' from 'C:\\Appdev\\codechat\\venv\\Lib\\site-packages\\PyInstaller\\hooks'
+43066 INFO: Processing standard module hook 'hook-xml.dom.domreg.py' from 'C:\\Appdev\\codechat\\venv\\Lib\\site-packages\\PyInstaller\\hooks'
+45864 INFO: Processing standard module hook 'hook-pytz.py' from 'C:\\Appdev\\codechat\\venv\\Lib\\site-packages\\PyInstaller\\hooks'
+47425 INFO: Processing module hooks (post-graph stage)...
+48252 INFO: Processing pre-safe-import-module hook 'hook-tomli.py' from 'C:\\Appdev\\codechat\\venv\\Lib\\site-packages\\PyInstaller\\hooks\\pre_safe_import_module'
+48401 WARNING: Hidden import "tzdata" not found!
+48461 INFO: Performing binary vs. data reclassification (659 entries)
+48611 INFO: Looking for ctypes DLLs
+48729 INFO: Analyzing run-time hooks ...
+48745 INFO: Including run-time hook 'pyi_rth_inspect.py' from 'C:\\Appdev\\codechat\\venv\\Lib\\site-packages\\PyInstaller\\hooks\\rthooks'
+48750 INFO: Including run-time hook 'pyi_rth_pkgutil.py' from 'C:\\Appdev\\codechat\\venv\\Lib\\site-packages\\PyInstaller\\hooks\\rthooks'
+48759 INFO: Including run-time hook 'pyi_rth_multiprocessing.py' from 'C:\\Appdev\\codechat\\venv\\Lib\\site-packages\\PyInstaller\\hooks\\rthooks'
+48870 INFO: Creating base_library.zip...
+48925 INFO: Looking for dynamic libraries
+C:\Appdev\codechat\venv\Lib\site-packages\pydantic\experimental\__init__.py:7: PydanticExperimentalWarning: This module is experimental, its contents are subject to change and deprecation.
+  warnings.warn(
+54057 INFO: Extra DLL search directories (AddDllDirectory): []
+54059 INFO: Extra DLL search directories (PATH): []
+55214 INFO: Warnings written to C:\Appdev\codechat\build\CodeChat\warn-CodeChat.txt
+55803 INFO: Graph cross-reference written to C:\Appdev\codechat\build\CodeChat\xref-CodeChat.html
+55954 INFO: checking PYZ
+55955 INFO: Building PYZ because PYZ-00.toc is non existent
+55956 INFO: Building PYZ (ZlibArchive) C:\Appdev\codechat\build\CodeChat\PYZ-00.pyz
+58702 INFO: Building PYZ (ZlibArchive) C:\Appdev\codechat\build\CodeChat\PYZ-00.pyz completed successfully.
+58858 INFO: checking PKG
+58860 INFO: Building PKG because PKG-00.toc is non existent
+58861 INFO: Building PKG (CArchive) CodeChat.pkg
+71309 INFO: Building PKG (CArchive) CodeChat.pkg completed successfully.
+71338 INFO: Bootloader C:\Appdev\codechat\venv\Lib\site-packages\PyInstaller\bootloader\Windows-64bit-intel\run.exe
+71339 INFO: checking EXE
+71340 INFO: Building EXE because EXE-00.toc is non existent
+71342 INFO: Building EXE from EXE-00.toc
+71348 INFO: Copying bootloader EXE to C:\Appdev\codechat\dist\CodeChat.exe
+71355 INFO: Copying icon to EXE
+71362 INFO: Copying 0 resources to EXE
+71362 INFO: Embedding manifest in EXE
+71369 INFO: Appending PKG archive to EXE
+71397 INFO: Fixing EXE headers
+71849 INFO: Building EXE from EXE-00.toc completed successfully.
+71879 INFO: Build complete! The results are available in: C:\Appdev\codechat\dist

@@ -27,8 +27,10 @@ class ConversationDatabase:
         """
         Context manager for database connections with automatic commit/rollback
         """
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=30)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=30000")
         try:
             yield conn
             conn.commit()
@@ -459,7 +461,15 @@ class ConversationDatabase:
                     WHERE conversation_id = ? 
                     ORDER BY timestamp ASC
                 ''', (conversation_id,))
-                return [dict(row) for row in cursor.fetchall()]
+                messages = []
+                for row in cursor.fetchall():
+                    item = dict(row)
+                    try:
+                        item["metadata"] = json.loads(item["metadata"] or "{}")
+                    except (TypeError, json.JSONDecodeError):
+                        item["metadata"] = {}
+                    messages.append(item)
+                return messages
         except Exception as e:
             self.logger.error(f"Failed to get conversation messages: {str(e)}")
             raise

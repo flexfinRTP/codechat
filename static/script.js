@@ -11,6 +11,8 @@ const confirmDialogTemplate = document.getElementById('confirm-dialog-template')
 const fileInput = document.getElementById('file');
 const fileNameSpan = document.getElementById('file-name');
 const codeForm = document.getElementById('codeForm');
+const promptInput = document.getElementById('prompt');
+const submitBtn = document.getElementById('submitBtn');
 const toggleThemeBtn = document.getElementById('toggle-theme');
 const inputTokensSpan = document.getElementById('input-tokens');
 const outputTokensSpan = document.getElementById('output-tokens');
@@ -35,11 +37,15 @@ const modalCancelBtn = document.getElementById('modal-cancel-btn');
 
 const imageLightbox = document.getElementById('image-lightbox');
 const lightboxImg = document.getElementById('lightbox-img');
+const lightboxVideo = document.getElementById('lightbox-video');
+const lightboxAudio = document.getElementById('lightbox-audio');
+const lightboxPdf = document.getElementById('lightbox-pdf');
 const lightboxCaption = document.getElementById('lightbox-caption');
 
 const fileViewerModal = document.getElementById('file-viewer-modal');
 const fileViewerTitle = document.getElementById('file-viewer-title');
 const fileViewerCode = document.getElementById('file-viewer-code');
+const fileViewerFrame = document.getElementById('file-viewer-frame');
 const fileViewerAddCtx = document.getElementById('file-viewer-add-ctx');
 const fileViewerCopy = document.getElementById('file-viewer-copy');
 
@@ -331,7 +337,10 @@ async function loadFileTree(dirPath) {
 
             let icon = 'fa-file';
             if (item.is_dir) icon = 'fa-folder';
-            else if (item.is_image) icon = 'fa-file-image';
+            else if (item.media_kind === 'image' || item.is_image) icon = 'fa-file-image';
+            else if (item.media_kind === 'video') icon = 'fa-file-video';
+            else if (item.media_kind === 'audio') icon = 'fa-file-audio';
+            else if (item.media_kind === 'pdf') icon = 'fa-file-pdf';
             else {
                 const extIcons = {
                     '.py': 'fa-file-code', '.js': 'fa-file-code', '.ts': 'fa-file-code',
@@ -351,8 +360,8 @@ async function loadFileTree(dirPath) {
 
             if (item.is_dir) {
                 el.addEventListener('click', () => loadFileTree(item.path));
-            } else if (item.is_image) {
-                el.addEventListener('click', () => openImageLightbox(item.path, item.name));
+            } else if (item.media_kind) {
+                el.addEventListener('click', () => openMediaViewer(item.path, item.name, item.media_kind));
             } else if (!item.is_binary) {
                 el.addEventListener('click', () => openFileViewer(item.path, item.name));
             }
@@ -363,7 +372,7 @@ async function loadFileTree(dirPath) {
                     showFileTreeContextMenu(e, [
                         { label: 'Add folder to context', icon: 'fa-folder-plus', action: () => addFolderToContext(item.path) }
                     ]);
-                } else if (!item.is_binary) {
+                } else if (!item.is_binary && !item.media_kind) {
                     showFileTreeContextMenu(e, [
                         { label: 'Add to context', icon: 'fa-plus-circle', action: () => addFileToContext(item.path) }
                     ]);
@@ -400,18 +409,76 @@ function initializeFileTree() {
     });
 }
 
-// ─── Image Lightbox ──────────────────────────────────────────────────────────
-function openImageLightbox(imagePath, caption = '') {
-    lightboxImg.src = `/workspace-image?path=${encodeURIComponent(imagePath)}`;
-    lightboxCaption.textContent = caption || imagePath.split(/[/\\]/).pop();
+// ─── Media Viewer ────────────────────────────────────────────────────────────
+function mediaServeUrl(filePath) {
+    if (/^(https?:|data:|blob:)/i.test(filePath)) return filePath;
+    if (window.CodeChatEmbed) return CodeChatEmbed.mediaUrl(filePath, currentWorkspacePath);
+    const params = new URLSearchParams({ path: filePath });
+    if (currentWorkspacePath) params.set('workspace', currentWorkspacePath);
+    return `/workspace-media?${params.toString()}`;
+}
+
+function closeMediaViewer() {
+    imageLightbox.style.display = 'none';
+    lightboxVideo.pause();
+    lightboxVideo.removeAttribute('src');
+    lightboxVideo.load();
+    lightboxAudio.pause();
+    lightboxAudio.removeAttribute('src');
+    lightboxAudio.load();
+    lightboxPdf.removeAttribute('src');
+    lightboxImg.removeAttribute('src');
+    lightboxImg.style.display = 'none';
+    lightboxVideo.style.display = 'none';
+    lightboxAudio.style.display = 'none';
+    lightboxPdf.style.display = 'none';
+}
+
+function openMediaViewer(filePath, caption = '', kind = 'image') {
+    const url = mediaServeUrl(filePath);
+    lightboxImg.style.display = 'none';
+    lightboxVideo.style.display = 'none';
+    lightboxAudio.style.display = 'none';
+    lightboxPdf.style.display = 'none';
+    lightboxVideo.pause();
+    lightboxAudio.pause();
+
+    if (kind === 'video') {
+        lightboxVideo.src = url;
+        lightboxVideo.style.display = 'block';
+    } else if (kind === 'audio') {
+        lightboxAudio.src = url;
+        lightboxAudio.style.display = 'block';
+    } else if (kind === 'pdf') {
+        lightboxPdf.src = url;
+        lightboxPdf.style.display = 'block';
+    } else {
+        lightboxImg.src = url;
+        lightboxImg.style.display = 'block';
+    }
+
+    lightboxCaption.textContent = caption || filePath.split(/[/\\]/).pop();
     imageLightbox.style.display = 'flex';
+}
+
+function openImageLightbox(imagePath, caption = '') {
+    openMediaViewer(imagePath, caption, 'image');
 }
 
 function initializeLightbox() {
     imageLightbox.addEventListener('click', (e) => {
         if (e.target === imageLightbox || e.target.closest('.lightbox-close')) {
-            imageLightbox.style.display = 'none';
+            closeMediaViewer();
         }
+    });
+}
+
+function initializeChatMedia() {
+    const container = document.getElementById('conversation-container');
+    container.addEventListener('click', (e) => {
+        const mediaEl = e.target.closest('[data-media-kind]');
+        if (!mediaEl || mediaEl.dataset.mediaKind !== 'image') return;
+        openMediaViewer(mediaEl.dataset.mediaSrc, mediaEl.dataset.mediaCaption, 'image');
     });
 }
 
@@ -425,6 +492,10 @@ async function openFileViewer(filePath, fileName) {
             return;
         }
 
+        if (data.media_kind) {
+            openMediaViewer(filePath, fileName, data.media_kind);
+            return;
+        }
         if (data.is_image) {
             openImageLightbox(filePath, fileName);
             return;
@@ -437,6 +508,15 @@ async function openFileViewer(filePath, fileName) {
 
         if (window.Prism) {
             Prism.highlightElement(fileViewerCode);
+        }
+
+        const language = (data.language || '').toLowerCase();
+        if (fileViewerFrame && (language === 'html' || language === 'htm')) {
+            fileViewerFrame.style.display = 'block';
+            fileViewerFrame.srcdoc = data.content;
+        } else if (fileViewerFrame) {
+            fileViewerFrame.style.display = 'none';
+            fileViewerFrame.srcdoc = '';
         }
 
         fileViewerModal.style.display = 'flex';
@@ -699,84 +779,46 @@ async function applyCodeToFile(content, filePath) {
         fullPath = currentWorkspacePath + sep + filePath;
     }
 
-    showConfirmDialog(
-        'Apply Code to File',
-        `Write this code to:\n${fullPath}`,
-        async () => {
-            try {
-                const resp = await fetch('/write-file', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                        path: fullPath,
-                        content: content,
-                        workspace: currentWorkspacePath
-                    })
-                });
-                const data = await resp.json();
-                if (data.error) {
-                    showToast(data.error, 'error');
-                } else {
-                    showToast(`Saved: ${filePath}`, 'success');
-                    if (currentFileTreePath) loadFileTree(currentFileTreePath);
-                }
-            } catch (e) {
-                showToast('Failed to write file', 'error');
-            }
+    const convId = currentConversationIdInput.value;
+    if (!convId) {
+        showToast('Create a conversation first', 'warning');
+        return;
+    }
+    try {
+        const resp = await fetch('/stage-change', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                conversation_id: convId,
+                path: fullPath,
+                content: content,
+                workspace: currentWorkspacePath
+            })
+        });
+        const data = await resp.json();
+        if (data.error) {
+            showToast(data.error, 'error');
+            return;
         }
-    );
+        if (window.CodeChatHarness && CodeChatHarness.reloadPending) {
+            await CodeChatHarness.reloadPending();
+        } else if (window.CodeChatHarness) {
+            CodeChatHarness.showPendingChanges([data.change]);
+        }
+        showToast(`Review diff for ${filePath}`, 'info');
+    } catch (e) {
+        showToast('Failed to stage file change', 'error');
+    }
 }
 
 // ─── Message Formatting ─────────────────────────────────────────────────────
 function formatMessageContent(content) {
-    if (typeof marked !== 'undefined') {
-        let formatted = content;
-        const codeBlocks = [];
-        formatted = formatted.replace(/```(\w+)?(?::([^\n]+))?\n([\s\S]*?)```/g, (match, lang, path, code) => {
-            const placeholder = `%%CODEBLOCK_${codeBlocks.length}%%`;
-            codeBlocks.push({ lang: lang || 'text', path: path || null, code: code.trim() });
-            return placeholder;
+    if (window.CodeChatEmbed) {
+        return CodeChatEmbed.formatMessageContent(content, {
+            workspacePath: currentWorkspacePath,
+            marked: typeof marked !== 'undefined' ? marked : null,
+            Prism: window.Prism
         });
-
-        formatted = marked.parse(formatted);
-
-        codeBlocks.forEach((block, i) => {
-            const prismLang = block.lang || 'text';
-            let highlighted = block.code;
-            if (window.Prism && Prism.languages[prismLang]) {
-                highlighted = Prism.highlight(block.code, Prism.languages[prismLang], prismLang);
-            }
-            const pathLabel = block.path ? `<span class="code-path-label">${block.path}</span>` : '';
-            const applyBtnHtml = block.path
-                ? `<button class="inline-apply-btn" data-path="${block.path}" data-code-idx="${i}"><i class="fas fa-file-import"></i> Apply</button>`
-                : '';
-            const copyBtnHtml = `<button class="inline-copy-btn" data-code-idx="${i}"><i class="fas fa-copy"></i></button>`;
-            const codeHtml = `<div class="inline-code-block">
-                <div class="inline-code-header">
-                    <span class="inline-code-lang">${block.lang}</span>
-                    ${pathLabel}
-                    <div class="inline-code-actions">${applyBtnHtml}${copyBtnHtml}</div>
-                </div>
-                <pre><code class="language-${prismLang}">${highlighted}</code></pre>
-            </div>`;
-            formatted = formatted.replace(`%%CODEBLOCK_${i}%%`, codeHtml);
-        });
-
-        // Detect workspace images in response
-        if (currentWorkspacePath) {
-            formatted = formatted.replace(
-                /(?:!\[([^\]]*)\]\(([^)]+)\))/g,
-                (match, alt, src) => {
-                    if (src.match(/\.(png|jpg|jpeg|gif|webp|svg|bmp)$/i)) {
-                        const imgSrc = `/workspace-image?path=${encodeURIComponent(src)}`;
-                        return `<div class="chat-image-container"><img src="${imgSrc}" alt="${alt || src}" class="chat-image" onclick="openImageLightbox('${src}', '${alt || src}')"><span class="chat-image-caption">${alt || src.split(/[/\\]/).pop()}</span></div>`;
-                    }
-                    return match;
-                }
-            );
-        }
-
-        return formatted;
     }
 
     content = content.replace(/\n\n/g, '</p><p>');
@@ -811,6 +853,31 @@ function createMessageElement(message) {
     contentEl.className = 'message-content';
     contentEl.innerHTML = formatMessageContent(message.content);
 
+    const metadata = message.metadata && typeof message.metadata === 'object' ? message.metadata : {};
+    if (metadata.attachments && metadata.attachments.length) {
+        const attachWrap = document.createElement('div');
+        attachWrap.className = 'message-attachments';
+        metadata.attachments.forEach(item => {
+            const chip = document.createElement('div');
+            chip.className = 'attachment-chip';
+            if (item.kind === 'image' && item.url) {
+                chip.innerHTML = `<img src="${item.url}" alt="${item.name}" class="chat-image" data-media-src="${item.url}" data-media-kind="image" data-media-caption="${item.name}"><span>${item.name}</span>`;
+            } else {
+                chip.textContent = item.name;
+            }
+            attachWrap.appendChild(chip);
+        });
+        contentEl.appendChild(attachWrap);
+    }
+    if (metadata.thinking) {
+        const think = document.createElement('details');
+        think.className = 'thinking-block';
+        think.open = localStorage.getItem('showThinking') === 'true';
+        think.innerHTML = `<summary>Thinking</summary><pre></pre>`;
+        think.querySelector('pre').textContent = metadata.thinking;
+        contentEl.appendChild(think);
+    }
+
     const metaEl = document.createElement('div');
     metaEl.className = 'message-meta';
     const ts = document.createElement('span');
@@ -825,16 +892,19 @@ function createMessageElement(message) {
 
     // Wire up inline code block buttons after rendering
     setTimeout(() => {
+        if (window.CodeChatEmbed) CodeChatEmbed.hydrate(el);
         el.querySelectorAll('.inline-apply-btn').forEach(btn => {
             btn.addEventListener('click', () => {
-                const codeEl = btn.closest('.inline-code-block').querySelector('code');
+                const block = btn.closest('.rich-preview-block') || btn.closest('.inline-code-block');
+                const codeEl = block.querySelector('code');
                 const path = btn.dataset.path;
                 applyCodeToFile(codeEl.textContent, path);
             });
         });
         el.querySelectorAll('.inline-copy-btn').forEach(btn => {
             btn.addEventListener('click', async () => {
-                const codeEl = btn.closest('.inline-code-block').querySelector('code');
+                const block = btn.closest('.rich-preview-block') || btn.closest('.inline-code-block');
+                const codeEl = block.querySelector('code');
                 try {
                     await navigator.clipboard.writeText(codeEl.textContent);
                     btn.innerHTML = '<i class="fas fa-check"></i>';
@@ -925,10 +995,17 @@ function handleConversationDelete(item) {
                     body: new URLSearchParams({ conversation_id: item.dataset.convId })
                 });
                 if (resp.ok) {
+                    if (window.CodeChatHarness && CodeChatHarness.stopConversationRun) {
+                        CodeChatHarness.stopConversationRun(item.dataset.convId);
+                    }
                     item.remove();
                     if (currentConversationIdInput.value === item.dataset.convId) {
                         currentConversationIdInput.value = '';
                         showWelcomeScreen();
+                        if (window.CodeChatHarness) {
+                            CodeChatHarness.showPendingChanges([]);
+                            CodeChatHarness.showCheckpoints([]);
+                        }
                     }
                 }
             } catch (e) {
@@ -975,6 +1052,34 @@ async function loadConversation(conversationId) {
             setWorkspace(data.workspace_path);
         }
 
+        if (window.CodeChatHarness) {
+            CodeChatHarness.showPendingChanges(data.pending_changes || []);
+            CodeChatHarness.showCheckpoints(data.checkpoints || []);
+            CodeChatHarness.refreshBudget();
+            if (CodeChatHarness.onConversationShown) CodeChatHarness.onConversationShown(conversationId);
+            const last = (data.messages || [])[data.messages.length - 1];
+            const stillRunning = CodeChatHarness.isConversationRunning && CodeChatHarness.isConversationRunning(conversationId);
+            if (last && last.role === 'user' && !stillRunning) {
+                const again = await fetch(`/load-conversation/${conversationId}`);
+                const fresh = await again.json();
+                if ((fresh.messages || []).length > (data.messages || []).length) {
+                    container.innerHTML = '';
+                    fresh.messages.forEach(message => {
+                        container.appendChild(createMessageElement(message));
+                    });
+                    if (fresh.tokens) {
+                        updateTokenCounters({
+                            total_input_tokens: fresh.tokens.total_input_tokens,
+                            total_output_tokens: fresh.tokens.total_output_tokens,
+                            total_tokens: fresh.tokens.total_input_tokens + fresh.tokens.total_output_tokens
+                        });
+                    }
+                    CodeChatHarness.showPendingChanges(fresh.pending_changes || []);
+                    CodeChatHarness.showCheckpoints(fresh.checkpoints || []);
+                }
+            }
+        }
+
         container.scrollTop = container.scrollHeight;
         loadContextFiles();
     } catch (e) {
@@ -987,8 +1092,9 @@ async function loadConversation(conversationId) {
 async function handleFormSubmit(event) {
     event.preventDefault();
     const formData = new FormData(event.target);
-    const prompt = formData.get('prompt');
-    if (!prompt.trim()) return;
+    const prompt = formData.get('prompt') || '';
+    const attached = fileInput.files && fileInput.files.length;
+    if (!prompt.trim() && !attached) return;
 
     processingOverlay.classList.add('active');
 
@@ -1088,10 +1194,11 @@ function createConversationListItem(data) {
             </div>
             <small class="conversation-timestamp">${data.timestamp || ''}</small>
             ${wsName ? `<small class="conversation-workspace"><i class="fas fa-folder"></i> ${wsName}</small>` : ''}
+            <small class="conversation-run-label">Running</small>
         </div>
         <div class="conversation-actions">
-            <button class="icon-btn small rename-btn" title="Rename"><i class="fas fa-pencil"></i></button>
-            <button class="icon-btn small delete-btn" title="Delete"><i class="fas fa-trash"></i></button>
+            <button type="button" class="icon-btn small rename-btn" title="Rename" aria-label="Rename"><i class="fas fa-pencil"></i></button>
+            <button type="button" class="icon-btn small delete-btn" title="Delete" aria-label="Delete"><i class="fas fa-trash"></i></button>
         </div>
     `;
     return item;
@@ -1099,6 +1206,11 @@ function createConversationListItem(data) {
 
 function showWelcomeScreen() {
     const container = getConversationContainer();
+    if (window.CodeChatHarness) {
+        CodeChatHarness.showPendingChanges([]);
+        CodeChatHarness.showCheckpoints([]);
+        if (CodeChatHarness.onConversationShown) CodeChatHarness.onConversationShown('');
+    }
     container.innerHTML = `
         <div class="welcome-screen">
             <i class="fas fa-terminal welcome-icon"></i>
@@ -1134,14 +1246,22 @@ function initializeEventListeners() {
             fileNameSpan.textContent = 'Attach File';
             updateTokenCounters({ total_input_tokens: 0, total_output_tokens: 0, total_tokens: 0 });
             conversationList.insertBefore(createConversationListItem(data), conversationList.firstChild);
+            if (window.CodeChatHarness) {
+                CodeChatHarness.showPendingChanges([]);
+                CodeChatHarness.showCheckpoints([]);
+                if (CodeChatHarness.onConversationShown) CodeChatHarness.onConversationShown(data.conversation_id);
+            }
         } catch (e) {
             console.error('Error creating conversation:', e);
         }
     });
 
     fileInput.addEventListener('change', (e) => {
-        const file = e.target.files[0];
-        if (file) {
+        const files = Array.from(e.target.files || []);
+        const file = files[0];
+        if (files.length > 1) {
+            fileNameSpan.textContent = `${files.length} files`;
+        } else if (file) {
             fileNameSpan.textContent = file.name;
             const sizeMB = (file.size / (1024 * 1024)).toFixed(2);
             if (file.size > 1024 * 1024) {
@@ -1152,7 +1272,18 @@ function initializeEventListeners() {
         }
     });
 
-    codeForm.addEventListener('submit', handleFormSubmit);
+    codeForm.addEventListener('submit', (event) => {
+        if (window.CodeChatHarness) return CodeChatHarness.handleFormSubmit(event);
+        return handleFormSubmit(event);
+    });
+    promptInput.addEventListener('keydown', (e) => {
+        if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229) return;
+        if (e.shiftKey || e.altKey) return;
+        e.preventDefault();
+        if (document.body.classList.contains('runtime-busy')) return;
+        if (submitBtn && submitBtn.style.display === 'none') return;
+        codeForm.requestSubmit();
+    });
     toggleThemeBtn.addEventListener('click', toggleTheme);
 
     document.addEventListener('keydown', (e) => {
@@ -1166,9 +1297,11 @@ function initializeEventListeners() {
         }
         if (e.key === 'Escape') {
             document.querySelectorAll('.context-window').forEach(w => w.remove());
-            imageLightbox.style.display = 'none';
+            closeMediaViewer();
             fileViewerModal.style.display = 'none';
             browseModal.style.display = 'none';
+            const concurrentModal = document.getElementById('concurrent-run-modal');
+            if (concurrentModal) concurrentModal.style.display = 'none';
         }
     });
 
@@ -1193,6 +1326,8 @@ function initializeEventListeners() {
 
 // ─── Initialize Application ──────────────────────────────────────────────────
 function initializeApplication() {
+    const splashStatus = document.getElementById('splash-status');
+    if (splashStatus) splashStatus.textContent = 'Loading interface…';
     initializeTheme();
     initializeSidebar();
     initializeSidebarTabs();
@@ -1200,10 +1335,32 @@ function initializeApplication() {
     initializeBrowseModal();
     initializeFileTree();
     initializeLightbox();
+    initializeChatMedia();
     initializeFileViewer();
+    if (window.mermaid) {
+        mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', theme: 'dark' });
+    }
     initializeConversationHandlers();
     initializeEventListeners();
+    if (window.CodeChatHarness) CodeChatHarness.initialize();
     showWelcomeScreen();
+    hideSplashScreen();
 }
+
+// ─── Splash Screen ───────────────────────────────────────────────────────────
+function hideSplashScreen() {
+    const splash = document.getElementById('splash-screen');
+    if (!splash) return;
+    const status = document.getElementById('splash-status');
+    if (status) status.textContent = 'Ready';
+    // Small delay so the loader is visible even on fast loads
+    setTimeout(() => {
+        splash.classList.add('hidden');
+        setTimeout(() => splash.remove(), 500);
+    }, 700);
+}
+
+// Fallback: never leave the splash stuck if initialization throws
+window.addEventListener('load', () => setTimeout(hideSplashScreen, 2500));
 
 document.addEventListener('DOMContentLoaded', initializeApplication);

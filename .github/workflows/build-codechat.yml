@@ -1,0 +1,54 @@
+name: Build CodeChat
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m pip install -r requirements.txt pyinstaller
+      - run: python -m PyInstaller --noconfirm --clean CodeChat.spec
+      - run: Compress-Archive -Path dist/CodeChat.exe -DestinationPath dist/CodeChat-windows.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CodeChat-windows
+          path: dist/CodeChat-windows.zip
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m pip install -r requirements.txt pyinstaller
+      - run: python -m PyInstaller --noconfirm --clean CodeChat.spec
+      - run: ditto -c -k --keepParent dist/CodeChat.app dist/CodeChat-macos.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CodeChat-macos
+          path: dist/CodeChat-macos.zip
+
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: sudo apt-get update && sudo apt-get install -y python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1 zip
+      - run: python -m pip install -r requirements.txt pyinstaller 'pywebview[gtk]'
+      - run: python -m PyInstaller --noconfirm --clean CodeChat.spec
+      - run: zip -j dist/CodeChat-linux.zip dist/CodeChat
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CodeChat-linux
+          path: dist/CodeChat-linux.zip

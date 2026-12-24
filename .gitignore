@@ -40,3 +40,5 @@ Thumbs.db
 
 # Specific to this project
 conversations.db
+uploads/
+CodeChat.exe
