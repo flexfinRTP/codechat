@@ -54,11 +54,13 @@ def is_network_path(raw: str) -> bool:
     if lowered.lower().startswith("\\\\?\\unc\\"):
         return True
     if text.lower().startswith("file:"):
-        rest = text[5:].lstrip("/\\")
-        if rest.startswith("\\\\") or (rest and rest[0] not in "/\\" and ":" not in rest[:3]):
-            host = rest.split("/", 1)[0].split("\\", 1)[0]
-            if host and host.lower() not in {"", "localhost", "127.0.0.1"}:
-                return True
+        from urllib.parse import unquote, urlparse
+
+        parsed = urlparse(text)
+        host = unquote(parsed.netloc or "").strip()
+        if host and host.lower() not in {"localhost", "127.0.0.1"}:
+            return True
+        return False
     if os.name == "nt":
         drive = Path(text).drive
         if drive and len(drive) >= 2 and drive[1] == ":":

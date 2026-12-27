@@ -4,6 +4,7 @@ import unittest
 from pathlib import Path
 
 from media import classify_media, mime_for_path, resolve_media_path
+from paths import is_network_path
 
 
 class MediaClassificationTests(unittest.TestCase):
@@ -42,6 +43,9 @@ class MediaPathTests(unittest.TestCase):
             file_url = media_file.resolve().as_uri()
             resolved = resolve_media_path(file_url)
             self.assertEqual(resolved, media_file.resolve())
+            self.assertFalse(is_network_path(file_url))
+            self.assertFalse(is_network_path("file:///tmp/still.png"))
+            self.assertTrue(is_network_path("file://example.invalid/share/pic.png"))
 
     def test_rejects_empty_path(self):
         with self.assertRaises(ValueError):

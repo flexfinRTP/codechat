@@ -531,7 +531,8 @@ class LocalServerMatchTests(unittest.TestCase):
 
         catalog = Path(local_models.get_model("ornith-uncensored")["path"])
         script = Path(r"D:\llm\start-model.ps1")
-        self.assertTrue(script.is_file(), "start-model.ps1 is missing")
+        if not script.is_file():
+            self.skipTest("D:\\llm\\start-model.ps1 is not on this machine")
         text = script.read_text(encoding="utf-8")
         self.assertIn(str(catalog), text)
         self.assertTrue(catalog.is_file(), str(catalog))
@@ -549,7 +550,8 @@ class LocalServerMatchTests(unittest.TestCase):
         from paths import resource_root
 
         source = resource_root() / "conversations.db"
-        self.assertTrue(source.is_file())
+        if not source.is_file():
+            self.skipTest("conversations.db is local data and is not in the repository")
         with tempfile.TemporaryDirectory() as tmp:
             copy_path = Path(tmp) / "conversations.db"
             shutil.copy2(source, copy_path)
