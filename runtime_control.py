@@ -7,13 +7,15 @@ import os
 import subprocess
 import threading
 import time
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 from urllib.parse import urlparse
 
 import requests
 
+import local_models
 from paths import resolve_llm_root
 from tokens import server_root
 
@@ -34,42 +36,85 @@ LOG_PATH = LLM_ROOT / "logs" / "llama-server.log"
 OPENCODE_CONFIG = Path.home() / ".config" / "opencode" / "opencode.json"
 CLINE_DATA_DIR = Path(os.getenv("CLINE_DATA_DIR", str(Path.home() / ".cline" / "data")))
 CLINE_SETTINGS_DIR = CLINE_DATA_DIR / "settings"
-LLAMA_BASE_URL = "http://127.0.0.1:8080/v1"
-
-MODELS = {
-    "ornith-uncensored": {
-        "id": "ornith-uncensored",
-        "label": "Ornith",
-        "alias": "ornith-uncensored",
-        "path": Path(os.getenv(
-            "ORNITH_MODEL_PATH",
-            str(LLM_ROOT / "models" / "ornith-1.5-9b-uncensored" / "Ornith-1.5-9B-Uncensored-Q4_K_M.gguf"),
-        )),
-        "kind": "dense",
-        "mmproj": Path(os.getenv(
-            "ORNITH_MMPROJ_PATH",
-            str(LLM_ROOT / "models" / "ornith-1.5-9b-uncensored" / "mmproj-Ornith-1.5-9B-BF16.gguf"),
-        )),
-    },
-    "unbound-v2": {
-        "id": "unbound-v2",
-        "label": "Qwen4",
-        "alias": "unbound-v2",
-        "path": Path(os.getenv(
-            "LLAMA_MODEL_PATH",
-            str(LLM_ROOT / "models" / "unbound-iq4xs" / "IQ4_XS" / "Qwen4-35B-A3B-Unbound-IQ4_XS-00001-of-00002.gguf"),
-        )),
-        "kind": "qwen4-moe",
-        "mmproj": Path(os.getenv(
-            "QWEN4_MMPROJ_PATH",
-            str(LLM_ROOT / "models" / "unbound-iq4xs" / "mmproj-Q8_0.gguf"),
-        )),
-    },
-}
 DEFAULT_MODEL = "ornith-uncensored"
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+_DOWNLOAD_ENV = {
+    "HF_TOKEN",
+    "HUGGING_FACE_HUB_TOKEN",
+    "HUGGINGFACE_HUB_TOKEN",
+    "LLAMA_ARG_HF_REPO",
+    "LLAMA_ARG_HF_FILE",
+    "LLAMA_ARG_HF_TOKEN",
+    "LLAMA_ARG_MODEL_URL",
+}
 
 _reload_lock = threading.Lock()
 _reloading = False
+_offline_support: Optional[bool] = None
+_offline_lock = threading.Lock()
+
+
+def llama_host() -> str:
+    raw = (os.getenv("LLAMA_HOST") or "127.0.0.1").strip() or "127.0.0.1"
+    if raw.lower() in _LOOPBACK_HOSTS:
+        return "127.0.0.1" if raw.lower() == "localhost" else raw
+    return "127.0.0.1"
+
+
+def llama_port() -> int:
+    raw = (os.getenv("LLAMA_PORT") or "8080").strip() or "8080"
+    try:
+        port = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"LLAMA_PORT must be an integer, got {raw!r}") from exc
+    if port < 1 or port > 65535:
+        raise ValueError(f"LLAMA_PORT must be between 1 and 65535, got {port}")
+    return port
+
+
+def local_base_url() -> str:
+    host = llama_host()
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    return f"http://{host}:{llama_port()}/v1"
+
+
+LLAMA_BASE_URL = local_base_url()
+
+
+def _runtime_spec(record: Dict[str, Any]) -> Dict[str, Any]:
+    mmproj = record.get("mmproj")
+    return {
+        "id": record["id"],
+        "label": record["label"],
+        "alias": record.get("alias") or record["id"],
+        "path": Path(record["path"]),
+        "kind": record.get("kind") or "dense",
+        "mmproj": Path(mmproj) if mmproj else None,
+        "builtin": bool(record.get("builtin")),
+    }
+
+
+class _CatalogMap(Mapping):
+    """Live view of the local model catalog for existing MODELS importers."""
+
+    def _specs(self) -> Dict[str, Dict[str, Any]]:
+        return {record["id"]: _runtime_spec(record) for record in local_models._all_records()}
+
+    def __getitem__(self, key: str) -> Dict[str, Any]:
+        specs = self._specs()
+        if key not in specs:
+            raise KeyError(key)
+        return specs[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._specs())
+
+    def __len__(self) -> int:
+        return len(self._specs())
+
+
+MODELS = _CatalogMap()
 
 
 def is_reloading() -> bool:
@@ -173,9 +218,31 @@ def extract_n_ctx(payload: Dict[str, Any]) -> Optional[int]:
     return None
 
 
-def read_server_context(base_url: str, timeout: float = 3.0) -> Optional[int]:
+def _http_get(url: str, timeout: float, policy=None):
+    from netguard import check_url
+    from policy import ChatPolicy, MODE_PRIVATE
+
+    bound = policy if policy is not None else ChatPolicy(MODE_PRIVATE)
+    check_url(url, bound)
+    from netguard import is_loopback_ip, pin_url, resolve_host_ips
+    from urllib.parse import urlparse
+
+    expected = resolve_host_ips(urlparse(url).hostname or "")
+    if bound.is_private and (not expected or not all(is_loopback_ip(ip) for ip in expected)):
+        from policy import PolicyError
+        raise PolicyError("Private policy allows loopback URLs only")
+    pinned, host_header = pin_url(url, expected)
+    session = requests.Session()
+    session.trust_env = False
     try:
-        response = requests.get(f"{server_root(base_url)}/props", timeout=timeout)
+        return session.get(pinned, timeout=timeout, headers={"Host": host_header})
+    finally:
+        session.close()
+
+
+def read_server_context(base_url: str, timeout: float = 3.0, policy=None) -> Optional[int]:
+    try:
+        response = _http_get(f"{server_root(base_url)}/props", timeout=timeout, policy=policy)
         if not response.ok:
             return None
         payload = response.json()
@@ -186,10 +253,25 @@ def read_server_context(base_url: str, timeout: float = 3.0) -> Optional[int]:
     return None
 
 
-def read_modalities(base_url: str, timeout: float = 3.0) -> Dict[str, bool]:
+def detect_vision(settings: Dict[str, Any]) -> bool:
+    mode = settings.get("vision_mode", "auto")
+    if mode == "on":
+        return True
+    if mode == "off":
+        return False
+    return read_modalities(settings["base_url"], policy=settings.get("_policy"))["vision"]
+
+
+def detect_video(settings: Dict[str, Any]) -> bool:
+    if settings.get("vision_mode", "auto") == "off":
+        return False
+    return read_modalities(settings["base_url"], policy=settings.get("_policy"))["video"]
+
+
+def read_modalities(base_url: str, timeout: float = 3.0, policy=None) -> Dict[str, bool]:
     empty = {"vision": False, "video": False, "audio": False}
     try:
-        response = requests.get(f"{server_root(base_url)}/props", timeout=timeout)
+        response = _http_get(f"{server_root(base_url)}/props", timeout=timeout, policy=policy)
         if not response.ok:
             return empty
         payload = response.json()
@@ -205,9 +287,9 @@ def read_modalities(base_url: str, timeout: float = 3.0) -> Dict[str, bool]:
         return empty
 
 
-def read_server_model(base_url: str, timeout: float = 3.0) -> Optional[str]:
+def read_server_model(base_url: str, timeout: float = 3.0, policy=None) -> Optional[str]:
     try:
-        response = requests.get(f"{base_url.rstrip('/')}/models", timeout=timeout)
+        response = _http_get(f"{base_url.rstrip('/')}/models", timeout=timeout, policy=policy)
         if not response.ok:
             return None
         payload = response.json()
@@ -223,6 +305,76 @@ def read_server_model(base_url: str, timeout: float = 3.0) -> Optional[str]:
 
 def server_ready(base_url: str) -> bool:
     return read_server_context(base_url) is not None
+
+
+def _resolve_reported_model_path(raw: str) -> Optional[Path]:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    candidate = Path(text)
+    options = [candidate]
+    if not candidate.is_absolute():
+        options.extend([
+            Path.cwd() / candidate,
+            LLM_ROOT / candidate,
+            SERVER_EXE.parent / candidate,
+        ])
+    for option in options:
+        try:
+            resolved = option.expanduser().resolve()
+        except OSError:
+            continue
+        if resolved.is_file():
+            return resolved
+    return None
+
+
+def verify_local_server() -> Tuple[bool, str]:
+    """Fail closed unless CodeChat's llama-server is serving a catalog GGUF."""
+    base = local_base_url()
+    props_url = f"{server_root(base)}/props"
+    try:
+        response = _http_get(props_url, timeout=3.0)
+    except requests.RequestException as exc:
+        return False, (
+            f"CodeChat's llama-server is not reachable at {base} ({exc}). "
+            "Start the local server and confirm it is bound to loopback."
+        )
+    if not response.ok:
+        return False, (
+            f"CodeChat's llama-server at {base} returned HTTP {response.status_code} for /props. "
+            "Private mode requires the CodeChat-managed local server."
+        )
+    try:
+        payload = response.json()
+    except ValueError:
+        return False, f"CodeChat's llama-server at {base} returned invalid JSON from /props."
+    if not isinstance(payload, dict):
+        return False, f"CodeChat's llama-server at {base} returned an unexpected /props payload."
+    raw_path = payload.get("model_path")
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return False, (
+            f"The server at {base} did not report model_path. "
+            "Private mode accepts only CodeChat's llama-server running a catalog GGUF file."
+        )
+    resolved = _resolve_reported_model_path(raw_path)
+    if resolved is None:
+        return False, (
+            f"Server model_path {raw_path!r} is not an existing local file. "
+            "Point llama-server at a catalog GGUF on this machine."
+        )
+    if local_models._is_network_path(str(resolved)):
+        return False, (
+            f"Server model_path {resolved} is on a network share. "
+            "Private mode requires a local GGUF file."
+        )
+    match = local_models.find_by_file(resolved)
+    if match is None:
+        return False, (
+            f"Server model_path {resolved} is not in the local model catalog. "
+            "Add the GGUF in CodeChat or switch to a catalog model, then reload."
+        )
+    return True, f"Local server is running catalog model {match['id']} from {resolved}."
 
 
 def _port_from_base_url(base_url: str) -> int:
@@ -305,6 +457,29 @@ def stop_llama_server(base_url: str) -> None:
     raise RuntimeError(f"llama-server did not release port {port}")
 
 
+def llama_supports_offline(force: bool = False) -> Optional[bool]:
+    """Return True/False when --help can be read, otherwise None for launch-time detection."""
+    global _offline_support
+    with _offline_lock:
+        if _offline_support is not None and not force:
+            return _offline_support
+        if not SERVER_EXE.is_file():
+            return None
+        try:
+            completed = subprocess.run(
+                [str(SERVER_EXE), "--help"],
+                capture_output=True,
+                text=True,
+                timeout=20,
+                cwd=str(SERVER_EXE.parent),
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        blob = f"{completed.stdout or ''}\n{completed.stderr or ''}"
+        _offline_support = "--offline" in blob
+        return _offline_support
+
+
 def launch_args(context_window: int, model_id: str) -> List[str]:
     spec = model_spec(model_id)
     context_window = normalize_context(context_window)
@@ -312,8 +487,13 @@ def launch_args(context_window: int, model_id: str) -> List[str]:
         str(SERVER_EXE),
         "-m", str(spec["path"]),
         "--alias", spec["alias"],
-        "--host", "127.0.0.1",
-        "--port", "8080",
+        "--host", llama_host(),
+        "--port", str(llama_port()),
+    ]
+    supported = llama_supports_offline()
+    if supported is not False:
+        args.append("--offline")
+    args.extend([
         "-ngl", "99",
         "-fa", "on",
         "-ctk", "q8_0",
@@ -321,7 +501,7 @@ def launch_args(context_window: int, model_id: str) -> List[str]:
         "-c", str(context_window),
         "-t", "16",
         "--jinja",
-    ]
+    ])
     mmproj = spec.get("mmproj")
     if mmproj and Path(mmproj).is_file():
         args.extend(["--mmproj", str(mmproj), "--no-mmproj-offload", "--image-min-tokens", "1024"])
@@ -336,15 +516,28 @@ def launch_args(context_window: int, model_id: str) -> List[str]:
             "--top-p", "0.95",
             "--top-k", "20",
         ])
-    else:
+    args.extend([
+        "--reasoning", "on",
+        "--reasoning-format", "deepseek",
+    ])
+    if spec["kind"] != "qwen4-moe":
         args.extend([
-            "--reasoning", "on",
-            "--reasoning-format", "deepseek",
             "--temp", "0.6",
             "--top-p", "0.95",
             "--top-k", "20",
         ])
     return args
+
+
+def _launch_env() -> Dict[str, str]:
+    env = os.environ.copy()
+    for key in list(env):
+        if key.upper() in _DOWNLOAD_ENV:
+            env.pop(key, None)
+    env["LLAMA_ARG_OFFLINE"] = "1"
+    env["LLAMA_ARG_HOST"] = llama_host()
+    env["LLAMA_ARG_PORT"] = str(llama_port())
+    return env
 
 
 def start_llama_server(context_window: int, model_id: Optional[str] = None) -> None:
@@ -361,13 +554,20 @@ def start_llama_server(context_window: int, model_id: Optional[str] = None) -> N
         "cwd": str(SERVER_EXE.parent),
         "stdout": log_handle,
         "stderr": subprocess.STDOUT,
+        "env": _launch_env(),
     }
     if os.name == "nt":
         popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
     else:
         popen_kwargs["start_new_session"] = True
+    args = launch_args(context_window, selected)
     try:
-        subprocess.Popen(launch_args(context_window, selected), **popen_kwargs)
+        proc = subprocess.Popen(args, **popen_kwargs)
+        if llama_supports_offline() is None and "--offline" in args:
+            time.sleep(0.8)
+            if proc.poll() is not None:
+                retry = [item for item in args if item != "--offline"]
+                subprocess.Popen(retry, **popen_kwargs)
     finally:
         log_handle.close()
 
@@ -384,23 +584,36 @@ def wait_for_ready(base_url: str, context_window: int, model_id: str, timeout_se
     raise TimeoutError(f"llama-server did not load {alias} at context {context_window}")
 
 
+def advertised_inputs(spec: Dict[str, Any], loaded_alias: Optional[str], live: Optional[Dict[str, bool]]) -> List[str]:
+    inputs = ["text"]
+    if loaded_alias and spec.get("alias") == loaded_alias and live is not None:
+        if live.get("vision"):
+            inputs.append("image")
+        if live.get("video"):
+            inputs.append("video")
+    return inputs
+
+
 def sync_opencode(context_window: int, max_tokens: int, model_id: Optional[str] = None) -> None:
     if not OPENCODE_CONFIG.is_file():
         return
     selected = normalize_model(model_id or read_runtime()["model_id"])
+    loaded_alias = read_server_model(local_base_url())
+    live = read_modalities(local_base_url()) if loaded_alias else None
     try:
         payload = json.loads(OPENCODE_CONFIG.read_text(encoding="utf-8"))
         provider = payload["providers"]["llamacpp"]
         models = provider.setdefault("models", {})
         output_limit = clamp_max_tokens(max_tokens, context_window)
         for spec in MODELS.values():
+            inputs = advertised_inputs(spec, loaded_alias, live)
             entry = models.setdefault(spec["alias"], {
                 "name": spec["label"],
-                "capabilities": {"tools": True, "input": ["text", "image", "video"], "output": ["text"]},
+                "capabilities": {"tools": True, "input": inputs, "output": ["text"]},
                 "limit": {},
             })
             entry["name"] = spec["label"]
-            entry["capabilities"] = {"tools": True, "input": ["text", "image", "video"], "output": ["text"]}
+            entry["capabilities"] = {"tools": True, "input": inputs, "output": ["text"]}
             entry.setdefault("limit", {})
             entry["limit"]["context"] = int(context_window)
             entry["limit"]["output"] = output_limit
@@ -410,18 +623,38 @@ def sync_opencode(context_window: int, max_tokens: int, model_id: Optional[str] 
         return
 
 
-def _cline_model_entry(spec: Dict[str, Any], context_window: int, max_tokens: int) -> Dict[str, Any]:
+def _cline_model_entry(
+    spec: Dict[str, Any],
+    context_window: int,
+    max_tokens: int,
+    inputs: List[str],
+) -> Dict[str, Any]:
     output_limit = clamp_max_tokens(max_tokens, context_window)
+    sees_images = "image" in inputs
+    capabilities = ["streaming", "tools"]
+    if sees_images:
+        capabilities.append("images")
+    if "video" in inputs:
+        capabilities.append("video")
     return {
         "id": spec["alias"],
         "name": spec["label"],
         "contextWindow": int(context_window),
         "maxTokens": output_limit,
-        "supportsVision": True,
+        "supportsVision": sees_images,
         "supportsAttachments": True,
-        "capabilities": ["streaming", "tools", "images"],
-        "modalities": {"input": ["text", "image"], "output": ["text"]},
+        "capabilities": capabilities,
+        "modalities": {"input": list(inputs), "output": ["text"]},
     }
+
+
+def _cline_provider_capabilities(inputs: List[str]) -> List[str]:
+    capabilities = ["streaming", "tools"]
+    if "image" in inputs:
+        capabilities.append("vision")
+    if "video" in inputs:
+        capabilities.append("video")
+    return capabilities
 
 
 def sync_cline(context_window: int, max_tokens: int, model_id: Optional[str] = None) -> None:
@@ -429,6 +662,11 @@ def sync_cline(context_window: int, max_tokens: int, model_id: Optional[str] = N
     alias = MODELS[selected]["alias"]
     output_limit = clamp_max_tokens(max_tokens, context_window)
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    base_url = local_base_url()
+    loaded_alias = read_server_model(base_url)
+    live = read_modalities(base_url) if loaded_alias else None
+    selected_inputs = advertised_inputs(MODELS[selected], loaded_alias, live)
+    provider_caps = _cline_provider_capabilities(selected_inputs)
     try:
         CLINE_SETTINGS_DIR.mkdir(parents=True, exist_ok=True)
         models_path = CLINE_SETTINGS_DIR / "models.json"
@@ -443,14 +681,19 @@ def sync_cline(context_window: int, max_tokens: int, model_id: Optional[str] = N
         models_payload["providers"]["openai-compatible"] = {
             "provider": {
                 "name": "llama.cpp",
-                "baseUrl": LLAMA_BASE_URL,
+                "baseUrl": base_url,
                 "defaultModelId": alias,
                 "protocol": "openai-chat",
                 "client": "openai-compatible",
-                "capabilities": ["streaming", "tools", "vision"],
+                "capabilities": list(provider_caps),
             },
             "models": {
-                spec["alias"]: _cline_model_entry(spec, context_window, max_tokens)
+                spec["alias"]: _cline_model_entry(
+                    spec,
+                    context_window,
+                    max_tokens,
+                    advertised_inputs(spec, loaded_alias, live),
+                )
                 for spec in MODELS.values()
             },
         }
@@ -474,12 +717,12 @@ def sync_cline(context_window: int, max_tokens: int, model_id: Optional[str] = N
                 "provider": "openai-compatible",
                 "client": "openai-compatible",
                 "protocol": "openai-chat",
-                "baseUrl": LLAMA_BASE_URL,
+                "baseUrl": base_url,
                 "apiKey": "local",
                 "model": alias,
                 "contextWindow": int(context_window),
                 "maxTokens": output_limit,
-                "capabilities": ["streaming", "tools", "vision"],
+                "capabilities": list(provider_caps),
             },
             "updatedAt": now,
             "tokenSource": "manual",
@@ -547,12 +790,12 @@ def apply_model(base_url: str, model_id: str, context_window: int, max_tokens: i
             _set_reloading(False)
 
 
-def runtime_status(base_url: str, saved_context: int) -> Dict[str, Any]:
-    loaded = read_server_context(base_url)
+def runtime_status(base_url: str, saved_context: int, policy=None) -> Dict[str, Any]:
+    loaded = read_server_context(base_url, policy=policy)
     runtime = read_runtime()
     spec = model_spec(runtime["model_id"])
-    served = read_server_model(base_url) if loaded is not None else None
-    modalities = read_modalities(base_url) if loaded is not None else {"vision": False, "video": False, "audio": False}
+    served = read_server_model(base_url, policy=policy) if loaded is not None else None
+    modalities = read_modalities(base_url, policy=policy) if loaded is not None else {"vision": False, "video": False, "audio": False}
     return {
         "context_window": saved_context,
         "server_context": loaded,

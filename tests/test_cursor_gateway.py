@@ -61,7 +61,7 @@ class CursorGatewayTests(unittest.TestCase):
         fitted = fit_chat_request(body, 32768)
         texts = [message.get("content") for message in fitted["messages"]]
         self.assertIn("keep this latest question", texts)
-        self.assertLessEqual(fitted["max_tokens"], 4096)
+        self.assertEqual(fitted["max_tokens"], 32768 // 6)
         self.assertLess(len(fitted["messages"]), 4)
 
     def test_fit_chat_request_keeps_tools_and_latest_tool_result(self):
@@ -121,6 +121,50 @@ class CursorGatewayTests(unittest.TestCase):
         self.assertIn("tool_calls", rewritten)
         self.assertIn("read_file", rewritten)
         self.assertIn("tool_calls", rewritten.split("finish_reason")[-1])
+
+    def test_fit_keeps_image_when_it_fits(self):
+        body = {
+            "model": "unbound-v2",
+            "messages": [
+                {"role": "system", "content": "You are a coding agent."},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "look at this " + ("detail " * 400)},
+                        {"type": "image_url", "image_url": {"url": "data:image/png;base64,xx"}},
+                    ],
+                },
+            ],
+        }
+        fitted = fit_chat_request(body, 32768)
+        content = fitted["messages"][-1]["content"]
+        self.assertIsInstance(content, list)
+        self.assertTrue(any(isinstance(part, dict) and part.get("type") == "image_url" for part in content))
+
+    def test_fit_drops_whole_image_with_note_when_it_does_not_fit(self):
+        body = {
+            "model": "unbound-v2",
+            "max_tokens": 256,
+            "messages": [
+                {"role": "system", "content": "You are a coding agent."},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "look at this"},
+                        {"type": "image_url", "image_url": {"url": "data:image/png;base64,xx"}},
+                    ],
+                },
+            ],
+        }
+        fitted = fit_chat_request(body, 2048)
+        content = fitted["messages"][-1]["content"]
+        if isinstance(content, list):
+            self.assertFalse(any(isinstance(part, dict) and part.get("type") == "image_url" for part in content))
+            blob = " ".join(part.get("text") or "" for part in content if isinstance(part, dict))
+        else:
+            blob = str(content)
+        self.assertIn("Media omitted", blob)
+        self.assertIn("look at this", blob)
 
 
 if __name__ == "__main__":

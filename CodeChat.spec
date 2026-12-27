@@ -1,5 +1,10 @@
 # -*- mode: python ; coding: utf-8 -*-
+import os
 import sys
+
+from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_submodules
+
+LOCAL_ONLY = os.environ.get("CODECHAT_LOCAL_ONLY", "").strip() in ("1", "true", "True")
 
 hiddenimports = [
     "openai",
@@ -14,7 +19,78 @@ hiddenimports = [
     "webview",
     "bottle",
     "proxy_tools",
+    "paths",
+    "policy",
+    "netguard",
+    "registry",
+    "sandbox",
+    "permissions",
+    "mcp_client",
+    "skills",
+    "instructions",
+    "web_tools",
+    "local_models",
+    "security",
+    "harness_guard",
+    "session_memory",
+    "subagents",
+    "media_prep",
+    "patches",
+    "thinking",
+    "watcher",
+    "runtime_control",
+    "settings_store",
+    "database",
+    "harness_db",
+    "attachments",
+    "media",
+    "tokens",
+    "context_budget",
+    "tools",
+    "terminal",
+    "agent",
+    "app",
+    "cursor_gateway",
+    "launcher",
 ]
+datas = [
+    ("templates", "templates"),
+    ("static", "static"),
+    ("mcp_presets.json", "."),
+    ("static/token.js", "static"),
+]
+binaries = []
+excludes = []
+
+if LOCAL_ONLY:
+    # app.py imports web_tools and mcp_client; those first-party modules stay.
+    # Connected third-party packages are omitted from a local-only freeze.
+    excludes += ["mcp", "trafilatura"]
+    hiddenimports = [name for name in hiddenimports if name not in {"mcp", "trafilatura"}]
+    marker = "local_only.marker"
+    if os.path.isfile(marker):
+        datas.append((marker, "."))
+else:
+    for package in ("mcp", "trafilatura"):
+        try:
+            pkg_datas, pkg_binaries, pkg_hidden = collect_all(package)
+        except Exception:
+            pkg_datas, pkg_binaries, pkg_hidden = [], [], []
+            try:
+                pkg_hidden = collect_submodules(package)
+                pkg_datas = collect_data_files(package)
+            except Exception:
+                pkg_hidden = [package]
+        datas += pkg_datas
+        binaries += pkg_binaries
+        hiddenimports += pkg_hidden
+    hiddenimports += [
+        "mcp",
+        "mcp.client.streamable_http",
+        "mcp.shared._httpx_utils",
+        "trafilatura",
+    ]
+
 icon = ["static/codechat-icon.png"]
 if sys.platform == "win32":
     hiddenimports += [
@@ -33,13 +109,13 @@ else:
 a = Analysis(
     ["codechat_app.py"],
     pathex=[],
-    binaries=[],
-    datas=[("templates", "templates"), ("static", "static")],
+    binaries=binaries,
+    datas=datas,
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    excludes=excludes,
     noarchive=False,
     optimize=0,
 )

@@ -5,8 +5,23 @@ on:
   push:
     tags:
       - "v*"
+  pull_request:
+  push:
+    branches:
+      - master
+      - main
 
 jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m pip install -r requirements.txt -r requirements-connected.txt
+      - run: python -m unittest discover -s tests -q
+
   windows:
     runs-on: windows-latest
     steps:
@@ -14,7 +29,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - run: python -m pip install -r requirements.txt pyinstaller
+      - run: python -m pip install -r requirements.txt -r requirements-connected.txt pyinstaller
       - run: python -m PyInstaller --noconfirm --clean CodeChat.spec
       - run: Compress-Archive -Path dist/CodeChat.exe -DestinationPath dist/CodeChat-windows.zip
       - uses: actions/upload-artifact@v4
@@ -29,7 +44,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - run: python -m pip install -r requirements.txt pyinstaller pillow
+      - run: python -m pip install -r requirements.txt -r requirements-connected.txt pyinstaller pillow
       - run: python -m PyInstaller --noconfirm --clean CodeChat.spec
       - run: ditto -c -k --keepParent dist/CodeChat.app dist/CodeChat-macos.zip
       - uses: actions/upload-artifact@v4
@@ -45,7 +60,7 @@ jobs:
         with:
           python-version: "3.11"
       - run: sudo apt-get update && sudo apt-get install -y zip libegl1 libxkbcommon-x11-0 libxcb-cursor0
-      - run: python -m pip install -r requirements.txt pyinstaller PyQt6 PyQt6-WebEngine
+      - run: python -m pip install -r requirements.txt -r requirements-connected.txt pyinstaller PyQt6 PyQt6-WebEngine
       - run: python -m PyInstaller --noconfirm --clean CodeChat.spec
       - run: zip -j dist/CodeChat-linux.zip dist/CodeChat
       - uses: actions/upload-artifact@v4
@@ -54,17 +69,20 @@ jobs:
           path: dist/CodeChat-linux.zip
 
   release:
+    if: startsWith(github.ref, 'refs/tags/v')
     needs: [windows, macos, linux]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: dist
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           gh release view desktop-latest >/dev/null 2>&1 && gh release delete desktop-latest --yes
           gh release create desktop-latest \

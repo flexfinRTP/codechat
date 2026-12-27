@@ -1,0 +1,16 @@
+{
+  "presets": [
+    {
+      "id": "playwright",
+      "name": "playwright",
+      "title": "Playwright MCP",
+      "description": "Official Microsoft Playwright MCP server. Isolated in-memory browser profile; nothing is written to disk. Requires Node.js and network access.",
+      "network": true,
+      "transport": "stdio",
+      "config": {
+        "command": "npx",
+        "args": ["-y", "@playwright/mcp@latest", "--isolated"]
+      }
+    }
+  ]
+}

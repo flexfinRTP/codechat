@@ -16,14 +16,32 @@ from pathlib import Path
 from paths import data_root, resolve_llm_root
 
 APP_ROOT = data_root()
-PYTHON = APP_ROOT / "venv" / "Scripts" / "python.exe"
+if os.name == "nt":
+    PYTHON = APP_ROOT / "venv" / "Scripts" / "python.exe"
+else:
+    PYTHON = APP_ROOT / "venv" / "bin" / "python"
 PACKAGED_EXE = APP_ROOT / ("CodeChat.exe" if os.name == "nt" else "CodeChat")
 LLM_ROOT = resolve_llm_root()
 START_MODEL = LLM_ROOT / ("start-model.ps1" if os.name == "nt" else "start-model.sh")
 LOG_DIR = LLM_ROOT / "logs"
 CODECHAT_URL = "http://127.0.0.1:5000"
-MODEL_URL = "http://127.0.0.1:8080/v1/models"
 CREATE_NO_WINDOW = 0x08000000
+
+
+def model_port() -> int:
+    from runtime_control import llama_port
+
+    return llama_port()
+
+
+def model_base_url() -> str:
+    from runtime_control import local_base_url
+
+    return local_base_url()
+
+
+def model_url() -> str:
+    return model_base_url().rstrip("/") + "/models"
 
 
 def port_open(port: int) -> bool:
@@ -50,27 +68,47 @@ def wait_for(check, timeout_sec: int, label: str) -> None:
 
 
 def start_model() -> None:
-    if port_open(8080) and http_ok(MODEL_URL):
+    if port_open(model_port()) and http_ok(model_url()):
         return
-    if not START_MODEL.is_file():
-        raise FileNotFoundError(f"Model start script not found: {START_MODEL}")
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     log_path = LOG_DIR / "llama-server-launch.log"
     log_handle = open(log_path, "a", encoding="utf-8")
-    subprocess.Popen(
-        [
+    env = os.environ.copy()
+    env.setdefault("LLM_ROOT", str(LLM_ROOT))
+    if START_MODEL.is_file() and os.name == "nt":
+        command = [
             "powershell",
             "-ExecutionPolicy",
             "Bypass",
             "-File",
             str(START_MODEL),
-        ],
-        cwd=str(START_MODEL.parent),
+        ]
+        cwd = str(START_MODEL.parent)
+    elif START_MODEL.is_file():
+        command = ["bash", str(START_MODEL)]
+        cwd = str(START_MODEL.parent)
+    else:
+        python = PYTHON if PYTHON.is_file() else Path(sys.executable)
+        command = [
+            str(python),
+            "-c",
+            (
+                "from runtime_control import local_base_url, read_runtime, start_llama_server, wait_for_ready; "
+                "runtime = read_runtime(); "
+                "start_llama_server(runtime['context_window'], runtime['model_id']); "
+                "wait_for_ready(local_base_url(), runtime['context_window'], runtime['model_id'])"
+            ),
+        ]
+        cwd = str(APP_ROOT)
+    subprocess.Popen(
+        command,
+        cwd=cwd,
         stdout=log_handle,
         stderr=subprocess.STDOUT,
-        creationflags=CREATE_NO_WINDOW,
+        env=env,
+        creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0,
     )
-    wait_for(lambda: port_open(8080) and http_ok(MODEL_URL), 240, "llama-server")
+    wait_for(lambda: port_open(model_port()) and http_ok(model_url()), 240, "llama-server")
 
 
 def start_codechat() -> None:

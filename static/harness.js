@@ -1,5 +1,6 @@
 (function () {
     const runs = new Map();
+    let lastSessionPlan = [];
     let watchRevision = 0;
     let watchTimer = null;
     let runtimeBusy = false;
@@ -12,7 +13,9 @@
         round: 1,
         maxRounds: 12,
         outChars: 0,
-        tool: ''
+        tool: '',
+        thinkingLive: '',
+        thinkingOpen: true
     };
     const RUN_LINES = {
         generate: ['Working the prompt', 'Checking context', 'Drafting the reply'],
@@ -75,24 +78,23 @@
         const stopBtn = $('stopBtn');
         const overlay = $('processing-overlay');
         const viewed = viewedRun();
-        const background = !viewed && anyRuns();
-        const hudRun = viewed || Array.from(runs.values())[0] || null;
+        const hudRun = viewed;
         if (submitBtn) submitBtn.style.display = viewed ? 'none' : '';
         if (stopBtn) stopBtn.style.display = viewed ? '' : 'none';
-        if (overlay) overlay.classList.toggle('active', !!hudRun);
-        if ($('overlay-open-run-btn')) $('overlay-open-run-btn').hidden = !background;
+        if (overlay) {
+            overlay.classList.toggle('active', !!hudRun);
+            overlay.hidden = !hudRun;
+        }
+        if ($('overlay-open-run-btn')) $('overlay-open-run-btn').hidden = true;
         if (hudRun) {
             runHud = hudRun.hud;
             startRunHud();
             renderRunHud();
-            renderPlan(hudRun.plan || [], !background);
-            if (background) {
-                if ($('processing-phase')) $('processing-phase').textContent = 'Background';
-                if ($('processing-status')) $('processing-status').textContent = `${conversationName(hudRun.conversationId)} is still running`;
-            }
+            renderPlan(hudRun.plan || [], true);
         } else {
             renderPlan([], false);
-            stopRunHud();
+            renderSessionPlan(lastSessionPlan, true);
+            if (!anyRuns()) stopRunHud();
         }
         document.querySelectorAll('.conversation-item').forEach(item => {
             markConversationRunning(item.dataset.convId, runs.has(runKey(item.dataset.convId)));
@@ -112,6 +114,7 @@
             search: 'Searching workspace',
             apply_patch: 'Staging patch',
             write_file: 'Staging write',
+            append_file: 'Staging append',
             run_command: 'Running command',
             update_plan: 'Updating plan'
         };
@@ -141,6 +144,11 @@
             toolEl.hidden = !runHud.tool;
             toolEl.textContent = runHud.tool;
         }
+        const thinkingEl = $('processing-thinking');
+        if (thinkingEl) {
+            thinkingEl.hidden = !runHud.thinkingLive;
+            thinkingEl.textContent = runHud.thinkingLive || '';
+        }
     }
 
     function makeHud() {
@@ -151,8 +159,20 @@
             round: 1,
             maxRounds: Number(($('setting-max-tool-rounds') && $('setting-max-tool-rounds').value) || 12),
             outChars: 0,
-            tool: ''
+            tool: '',
+            thinkingLive: '',
+            thinkingOpen: thinkingExpanded()
         };
+    }
+
+    function thinkingExpanded() {
+        return localStorage.getItem('showThinking') !== 'false';
+    }
+
+    function thinkingSnippet(text) {
+        const lines = String(text || '').split(/\n/).map(line => line.trim()).filter(Boolean);
+        const last = lines[lines.length - 1] || '';
+        return last.length > 160 ? `${last.slice(0, 157)}...` : last;
     }
 
     function startRunHud() {
@@ -160,18 +180,14 @@
         if (runHudTimer) return;
         runHudTimer = setInterval(() => {
             const viewed = viewedRun();
-            const hudRun = viewed || Array.from(runs.values())[0] || null;
+            const hudRun = viewed;
             if (!hudRun) return;
             runHud = hudRun.hud;
-            if (viewed && !runHud.tool && (runHud.phase === 'Generating' || runHud.phase === 'Continuing' || runHud.phase === 'Thinking' || runHud.phase === 'Writing')) {
+            if (!runHud.tool && !runHud.thinkingLive && (runHud.phase === 'Generating' || runHud.phase === 'Continuing' || runHud.phase === 'Thinking' || runHud.phase === 'Writing')) {
                 const kind = runHud.phase === 'Thinking' ? 'thinking' : runHud.phase === 'Writing' ? 'writing' : runHud.phase === 'Continuing' ? 'continue' : 'generate';
                 runHud.detail = pickRunLine(kind);
             }
             renderRunHud();
-            if (!viewed) {
-                if ($('processing-phase')) $('processing-phase').textContent = 'Background';
-                if ($('processing-status')) $('processing-status').textContent = `${conversationName(hudRun.conversationId)} is still running`;
-            }
         }, 400);
     }
 
@@ -184,12 +200,43 @@
         return (run && run.hud) || runHud;
     }
 
+    function planLabel(status) {
+        if (status === 'done') return 'Done';
+        if (status === 'in_progress') return 'Now';
+        if (status === 'cancelled') return 'Cancelled';
+        return 'Next';
+    }
+
+    function planItemsHtml(tasks) {
+        return (tasks || []).map(task => `<li data-status="${task.status || 'pending'}">${planLabel(task.status)}: ${task.title || ''}</li>`).join('');
+    }
+
     function renderPlan(tasks, visible) {
         const planEl = $('processing-plan');
         if (!planEl) return;
         const items = tasks || [];
         planEl.hidden = !visible || !items.length;
-        planEl.innerHTML = items.map(task => `<li data-status="${task.status || 'pending'}">${task.status === 'done' ? 'Done' : 'Next'}: ${task.title || ''}</li>`).join('');
+        planEl.innerHTML = planItemsHtml(items);
+        if (items.length) {
+            lastSessionPlan = items;
+            renderSessionPlan(items, true);
+        }
+    }
+
+    function renderSessionPlan(tasks, visible) {
+        const panel = $('session-plan');
+        const list = $('session-plan-list');
+        if (!panel || !list) return;
+        const items = tasks || [];
+        lastSessionPlan = items;
+        const open = items.some(task => task.status !== 'done' && task.status !== 'cancelled');
+        panel.hidden = !visible || !items.length || !open;
+        list.innerHTML = planItemsHtml(items);
+        const statusEl = $('session-plan-status');
+        if (statusEl) {
+            const remaining = items.filter(task => task.status !== 'done' && task.status !== 'cancelled').length;
+            statusEl.textContent = remaining ? `${remaining} open step${remaining === 1 ? '' : 's'}` : 'All steps finished';
+        }
     }
 
     function setStatus(text, run) {
@@ -209,6 +256,11 @@
             hud.phase = 'Continuing';
             hud.detail = pickRunLine('continue');
             hud.tool = '';
+        } else if (event.phase === 'waiting' || event.phase === 'retry' || event.phase === 'loop') {
+            hud.phase = event.phase === 'waiting' ? 'Waiting' : event.phase === 'retry' ? 'Retrying' : 'Loop guard';
+            hud.detail = event.message;
+            hud.tool = '';
+            hud.thinkingLive = '';
         } else if (event.phase === 'tools_fallback') {
             hud.phase = 'Tool mode';
             hud.detail = event.message || 'Switching tool mode';
@@ -235,30 +287,50 @@
         const targets = conversationId
             ? [getRun(conversationId)].filter(Boolean)
             : (viewedRun() ? [viewedRun()] : Array.from(runs.values()));
-        for (const run of targets) {
+        for (const run of targets) await requestStop(run);
+    }
+
+    // Ask the server to stop first so it can save the partial reply; abort only if it never answers.
+    async function requestStop(run) {
+        if (!run.runId) {
             if (run.abortController) run.abortController.abort();
-            if (run.runId) {
-                await fetch('/stop-run', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-                    body: new URLSearchParams({ run_id: run.runId })
-                });
-            }
+            return;
+        }
+        setTimeout(() => {
+            if (runs.get(runKey(run.conversationId)) === run && run.abortController) run.abortController.abort();
+        }, 8000);
+        try {
+            await fetch('/stop-run', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                body: new URLSearchParams({ run_id: run.runId })
+            });
+        } catch (err) {
+            if (run.abortController) run.abortController.abort();
         }
     }
 
     async function stopAllRuns() {
-        const targets = Array.from(runs.values());
-        for (const run of targets) {
-            if (run.abortController) run.abortController.abort();
-            if (run.runId) {
-                await fetch('/stop-run', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-                    body: new URLSearchParams({ run_id: run.runId })
-                });
-            }
+        for (const run of Array.from(runs.values())) await requestStop(run);
+    }
+
+    // Command output streams into one block that sits with the tool steps and clears when the command ends.
+    function showLiveCommandOutput(run, text) {
+        const container = getConversationContainer();
+        let live = container.querySelector('.tool-live-output');
+        if (!text) {
+            if (live) live.remove();
+            return;
         }
+        if (!live) {
+            live = document.createElement('pre');
+            live.className = 'tool-event tool-live-output';
+            const assistantMsg = run.assistantEl && run.assistantEl.closest('.message');
+            if (assistantMsg && assistantMsg.parentNode === container) container.insertBefore(live, assistantMsg);
+            else container.appendChild(live);
+        }
+        live.textContent = text.split('\n').slice(-12).join('\n');
+        container.scrollTop = container.scrollHeight;
     }
 
     function renderHunk(change, hunk) {
@@ -318,7 +390,7 @@
                 <div class="pending-change" data-change-id="${change.id}">
                     <div class="pending-change-header">
                         <button class="change-collapse-btn" data-change-id="${change.id}" title="Collapse / expand" aria-expanded="true"><i class="fas fa-chevron-down"></i></button>
-                        <span class="change-path">${change.path}</span>
+                        <span class="change-path">${CodeChatEmbed.escapeHtml(change.path || '')}</span>
                         <div>
                             <button class="secondary-btn expand-change" data-change-id="${change.id}" title="View diff fullscreen"><i class="fas fa-expand"></i></button>
                             <button class="secondary-btn reject-change" data-change-id="${change.id}">Reject</button>
@@ -403,7 +475,7 @@
         const resp = await fetch('/apply-change', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ change_id: Number(changeId), hunk_ids: selectedHunks(changeId) })
+            body: JSON.stringify({ change_id: Number(changeId), hunk_ids: selectedHunks(changeId), conversation_id: currentConversationIdInput.value })
         });
         const data = await resp.json();
         if (data.error) { showToast(data.error, 'error'); return; }
@@ -417,7 +489,7 @@
         const resp = await fetch('/reject-change', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ change_id: Number(changeId) })
+            body: JSON.stringify({ change_id: Number(changeId), conversation_id: currentConversationIdInput.value })
         });
         const data = await resp.json();
         if (data.error) { showToast(data.error, 'error'); return; }
@@ -444,6 +516,7 @@
         if (!convId) { showPendingChanges([]); return; }
         const resp = await fetch(`/pending-changes?conversation_id=${encodeURIComponent(convId)}`);
         const data = await resp.json();
+        if (!resp.ok) { showToast(data.error || 'Could not load pending changes', 'error'); return; }
         showPendingChanges(data.changes || []);
     }
 
@@ -467,7 +540,7 @@
             </div>` +
             items.slice(0, 8).map(item => `
                 <div class="checkpoint-item">
-                    <span>${item.path}</span>
+                    <span>${CodeChatEmbed.escapeHtml(item.path || '')}</span>
                     <button class="secondary-btn undo-checkpoint" data-checkpoint-id="${item.id}">Undo</button>
                 </div>
             `).join('');
@@ -495,6 +568,7 @@
         if (!convId) { showCheckpoints([]); return; }
         const resp = await fetch(`/checkpoints?conversation_id=${encodeURIComponent(convId)}`);
         const data = await resp.json();
+        if (!resp.ok) { showToast(data.error || 'Could not load checkpoints', 'error'); return; }
         showCheckpoints(data.checkpoints || []);
     }
 
@@ -502,7 +576,7 @@
         const resp = await fetch('/undo-checkpoint', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ checkpoint_id: Number(checkpointId) })
+            body: JSON.stringify({ checkpoint_id: Number(checkpointId), conversation_id: currentConversationIdInput.value })
         });
         const data = await resp.json();
         if (data.error) { showToast(data.error, 'error'); return; }
@@ -542,14 +616,17 @@
     function renderThinking(contentEl) {
         const thinking = contentEl.dataset.thinking || '';
         const existing = contentEl.querySelector('.thinking-block');
+        const wasOpen = existing ? existing.open : thinkingExpanded();
         if (existing) existing.remove();
-        if (!thinking || localStorage.getItem('showThinking') !== 'true') return;
+        if (!thinking) return;
         const think = document.createElement('details');
         think.className = 'thinking-block';
-        think.open = true;
+        think.open = contentEl.dataset.thinkingLive === 'true' ? true : wasOpen;
         think.innerHTML = '<summary>Thinking</summary><pre></pre>';
         think.querySelector('pre').textContent = thinking;
-        contentEl.appendChild(think);
+        contentEl.insertBefore(think, contentEl.firstChild);
+        const pre = think.querySelector('pre');
+        pre.scrollTop = pre.scrollHeight;
     }
 
     function updateStreamingContent(contentEl, extra, run) {
@@ -581,22 +658,48 @@
         });
     }
 
-    function appendToolEvent(text, run) {
-        if (run) run.toolEvents.push(text);
+    function toolResultSummary(name, args, result) {
+        const label = toolLabel(name, args || {});
+        if (!result) return label;
+        if (result.ok === false) return `${label} failed${result.error ? `: ${result.error}` : ''}`;
+        const extra = result.path || result.command || '';
+        if (extra && !label.includes(extra)) return `${label}: ${extra} finished`;
+        return `${label} finished`;
+    }
+
+    function appendToolEvent(text, run, failed) {
+        if (run) run.toolEvents.push({ text, failed: !!failed });
         if (run && !isViewing(run.conversationId)) return;
         const container = getConversationContainer();
         const el = document.createElement('div');
-        el.className = 'tool-event';
+        el.className = failed ? 'tool-event tool-event-fail' : 'tool-event';
         el.textContent = text;
-        container.appendChild(el);
+        const assistantMsg = run && run.assistantEl && run.assistantEl.closest('.message');
+        if (assistantMsg && assistantMsg.parentNode === container) {
+            container.insertBefore(el, assistantMsg);
+        } else {
+            container.appendChild(el);
+        }
         container.scrollTop = container.scrollHeight;
     }
 
-    function waitForApproval(command, run) {
+    function waitForApproval(event, run) {
         return new Promise(resolve => {
             const modal = $('approval-modal');
-            $('approval-command').textContent = command;
+            const payload = event && typeof event === 'object' ? event : { command: event };
+            if ($('approval-tool')) $('approval-tool').textContent = payload.tool || '';
+            if ($('approval-reason')) $('approval-reason').textContent = payload.reason || '';
+            if ($('approval-args-preview')) $('approval-args-preview').textContent = payload.args_preview || '';
+            $('approval-command').textContent = payload.command || '';
+            if ($('approval-arguments')) {
+                try {
+                    $('approval-arguments').textContent = JSON.stringify(payload.arguments || {}, null, 2);
+                } catch (err) {
+                    $('approval-arguments').textContent = '';
+                }
+            }
             modal.style.display = 'flex';
+            $('approval-accept').focus();
             const finish = async (approved) => {
                 modal.style.display = 'none';
                 await fetch('/approve-command', {
@@ -638,14 +741,16 @@
     function restoreRunView(run) {
         if (!run || !isViewing(run.conversationId)) return;
         const container = getConversationContainer();
-        run.toolEvents.forEach(text => {
+        run.toolEvents.forEach(item => {
+            const text = typeof item === 'string' ? item : (item && item.text) || '';
             const el = document.createElement('div');
-            el.className = 'tool-event';
+            el.className = item && item.failed ? 'tool-event tool-event-fail' : 'tool-event';
             el.textContent = text;
             container.appendChild(el);
         });
         run.assistantEl = appendStreamingMessage('assistant');
         run.assistantEl.dataset.thinking = run.thinking || '';
+        run.assistantEl.dataset.thinkingLive = 'true';
         run.assistantEl.dataset.raw = run.raw || '';
         if (run.raw) {
             run.assistantEl.innerHTML = formatMessageContent(run.raw);
@@ -697,15 +802,21 @@
                 const newName = generateConversationName(prompt || (fileInput.files[0] && fileInput.files[0].name) || 'New Chat');
                 const body = new URLSearchParams({ name: newName });
                 if (currentWorkspacePath) body.append('workspace_path', currentWorkspacePath);
+                if (window.CodeChatPrivacy) {
+                    await CodeChatPrivacy.persistModeIfNeeded();
+                    body.append('mode', CodeChatPrivacy.selectedMode());
+                    CodeChatPrivacy.appendConnectedConfirm(body);
+                }
                 const resp = await fetch('/new-conversation', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
                     body
                 });
-                if (!resp.ok) throw new Error('Failed to create new conversation');
                 const data = await resp.json();
+                if (!resp.ok) throw new Error(data.error || 'Failed to create new conversation');
                 currentConversationIdInput.value = data.conversation_id;
                 conversationList.insertBefore(createConversationListItem(data), conversationList.firstChild);
+                if (window.CodeChatPrivacy) CodeChatPrivacy.applyConversation({ mode: data.mode, messages: [] });
             }
         } catch (e) {
             showToast(e.message || 'Failed to create new conversation', 'error');
@@ -731,6 +842,18 @@
         };
         runs.set(runKey(convId), run);
         formData.set('conversation_id', convId);
+        if (window.CodeChatPrivacy) {
+            try {
+                await CodeChatPrivacy.persistModeIfNeeded();
+                CodeChatPrivacy.appendConnectedConfirm(formData);
+            } catch (err) {
+                showToast(err.message || 'Could not store chat mode', 'error');
+                runs.delete(runKey(convId));
+                return;
+            }
+        }
+        const planToggle = $('plan-mode-toggle');
+        if (planToggle && planToggle.checked) formData.set('plan_mode', '1');
         const userContent = prompt || '[Attachment]';
         getConversationContainer().appendChild(createMessageElement({
             role: 'user',
@@ -740,13 +863,30 @@
         }));
         run.assistantEl = appendStreamingMessage('assistant');
         run.assistantEl.dataset.thinking = '';
+        const privateToggle = $('private-mode-toggle');
+        const planWasOn = planToggle && planToggle.checked;
+        const privateWasOn = !privateToggle || privateToggle.checked;
         form.reset();
+        if (privateToggle) privateToggle.checked = privateWasOn;
+        if (planToggle) planToggle.checked = !!planWasOn;
         fileNameSpan.textContent = 'Attach File';
         syncRunUi();
         setStatus('Agent is working...', run);
 
         try {
-            const resp = await fetch('/process', { method: 'POST', body: formData, signal: run.abortController.signal });
+            let resp = await fetch('/process', { method: 'POST', body: formData, signal: run.abortController.signal });
+            if (resp.status === 409) {
+                let conflict = {};
+                try { conflict = await resp.json(); } catch (parseErr) { conflict = {}; }
+                if (conflict.workspace_warning && window.CodeChatPrivacy) {
+                    const confirmed = await CodeChatPrivacy.confirmWorkspace(conflict.workspace_warning);
+                    if (!confirmed) throw new Error(conflict.error || 'Workspace confirmation cancelled');
+                    formData.set('confirm_workspace', '1');
+                    resp = await fetch('/process', { method: 'POST', body: formData, signal: run.abortController.signal });
+                } else {
+                    throw new Error(conflict.error || 'This chat already has a run in progress');
+                }
+            }
             if (!resp.ok || !resp.body) {
                 let message = 'Failed to process request';
                 try {
@@ -755,6 +895,7 @@
                 } catch (parseErr) { /* keep default */ }
                 throw new Error(message);
             }
+            if (window.CodeChatPrivacy) CodeChatPrivacy.lockAfterMessage();
 
             const reader = resp.body.getReader();
             const decoder = new TextDecoder();
@@ -787,8 +928,9 @@
                     if (event.type === 'token') {
                         run.hud.outChars += (event.text || '').length;
                         run.hud.phase = 'Writing';
-                        run.hud.detail = pickRunLine('writing');
+                        run.hud.detail = 'Streaming the reply';
                         run.hud.tool = '';
+                        run.hud.thinkingLive = thinkingSnippet(run.thinking);
                         if (viewing) {
                             runHud = run.hud;
                             renderRunHud();
@@ -797,13 +939,17 @@
                     }
                     if (event.type === 'thinking') {
                         run.hud.phase = 'Thinking';
-                        run.hud.detail = pickRunLine('thinking');
                         run.thinking = (run.thinking || '') + event.text;
+                        run.hud.thinkingLive = thinkingSnippet(run.thinking);
+                        run.hud.detail = run.hud.thinkingLive || 'Thinking';
+                        run.hud.tool = '';
                         if (viewing && run.assistantEl) {
                             runHud = run.hud;
                             renderRunHud();
                             run.assistantEl.dataset.thinking = run.thinking;
+                            run.assistantEl.dataset.thinkingLive = 'true';
                             renderThinking(run.assistantEl);
+                            getConversationContainer().scrollTop = getConversationContainer().scrollHeight;
                         }
                     }
                     if (event.type === 'tool_start') {
@@ -811,21 +957,37 @@
                         if (event.max_rounds) run.hud.maxRounds = event.max_rounds;
                         run.hud.phase = 'Tool';
                         run.hud.tool = toolLabel(event.name, event.arguments || {});
-                        run.hud.detail = pickRunLine('tool');
+                        run.hud.detail = run.hud.tool;
+                        run.hud.thinkingLive = thinkingSnippet(run.thinking);
                         if (viewing) {
                             runHud = run.hud;
                             renderRunHud();
                         }
-                        appendToolEvent(`Tool ${event.name}`, run);
+                        appendToolEvent(run.hud.tool, run, false);
                     }
                     if (event.type === 'tool_result') {
-                        run.hud.tool = `${event.name} ${event.result && event.result.ok === false ? 'failed' : 'finished'}`;
+                        if (viewing) showLiveCommandOutput(run, '');
+                        const failed = !!(event.result && event.result.ok === false);
+                        const summary = toolResultSummary(event.name, event.arguments || {}, event.result || {});
+                        run.hud.tool = summary;
+                        run.hud.detail = summary;
                         if (viewing) {
                             runHud = run.hud;
                             renderRunHud();
                         }
-                        appendToolEvent(`Tool ${event.name} ${event.result && event.result.ok === false ? 'failed' : 'finished'}`, run);
+                        appendToolEvent(summary, run, failed);
                         if (event.pending_changes && viewing) showPendingChanges(event.pending_changes);
+                    }
+                    if (event.type === 'tool_output') {
+                        const text = [event.stdout, event.stderr].filter(Boolean).join('\n').trim();
+                        const tail = text.split('\n').slice(-3).join('\n');
+                        run.hud.phase = 'Command';
+                        run.hud.detail = `${event.seconds}s${tail ? ' · ' + tail.split('\n').pop().slice(0, 120) : ''}`;
+                        if (viewing) {
+                            runHud = run.hud;
+                            renderRunHud();
+                            showLiveCommandOutput(run, text);
+                        }
                     }
                     if (event.type === 'approval_required') {
                         run.hud.phase = 'Approval';
@@ -834,10 +996,14 @@
                             runHud = run.hud;
                             renderRunHud();
                         }
-                        await waitForApproval(event.command, run);
+                        await waitForApproval(event, run);
+                    }
+                    if (event.type === 'privacy_warning' && window.CodeChatPrivacy) {
+                        CodeChatPrivacy.showPrivacyWarning(event.message);
                     }
                     if (event.type === 'plan') {
                         run.plan = event.tasks || [];
+                        lastSessionPlan = run.plan;
                         run.hud.detail = run.plan.some(task => task.status !== 'done') ? 'Working the remaining plan' : run.hud.detail;
                         if (viewing) {
                             renderPlan(run.plan, true);
@@ -878,8 +1044,12 @@
                     }
                     showPendingChanges(completed.pending_changes || []);
                     updateTokenCounters(completed.total_tokens);
+                    renderSessionPlan(completed.plan || (completed.session && completed.session.plan) || [], true);
                     await reloadCheckpoints();
                     await refreshBudget();
+                    if (window.CodeChatPrivacy && completed.mode) {
+                        CodeChatPrivacy.applyConversation({ mode: completed.mode, messages: [{}] });
+                    }
                 } else if (viewing && typeof loadConversation === 'function') {
                     await loadConversation(convId);
                 } else {
@@ -922,9 +1092,12 @@
         }
     }
 
-    function applyContextUi(data) {
+    async function applyContextUi(data) {
         const loaded = data.server_context || data.context_window || 16384;
-        const modelId = data.model_id || data.model || 'ornith-uncensored';
+        const modelId = data.model_id || data.model || '';
+        if (window.CodeChatPrivacy) {
+            await CodeChatPrivacy.populateRuntimeChoices(data);
+        }
         if ($('context-size-select')) $('context-size-select').value = String(data.context_window || loaded);
         if ($('setting-context-window')) $('setting-context-window').value = String(data.context_window || loaded);
         if ($('model-select') && modelId) $('model-select').value = modelId;
@@ -945,7 +1118,7 @@
     async function refreshRuntime() {
         const resp = await fetch('/runtime/status');
         const data = await resp.json();
-        applyContextUi(data);
+        await applyContextUi(data);
         return data;
     }
 
@@ -1003,7 +1176,7 @@
                 await refreshRuntime();
                 return null;
             }
-            applyContextUi(data);
+            await applyContextUi(data);
             if ($('setting-max-tokens') && data.max_tokens) $('setting-max-tokens').value = data.max_tokens;
             if ($('setting-model') && data.model) $('setting-model').value = data.model;
             showToast(`Context ${data.server_context}`, 'success');
@@ -1037,7 +1210,7 @@
                 await refreshRuntime();
                 return null;
             }
-            applyContextUi(data);
+            await applyContextUi(data);
             if ($('setting-model') && data.model) $('setting-model').value = data.model;
             showToast(data.model_alias || data.model_id, 'success');
             refreshBudget();
@@ -1064,9 +1237,12 @@
         $('setting-max-tool-rounds').value = data.max_tool_rounds;
         $('setting-command-timeout').value = data.command_timeout_sec;
         $('setting-vision-mode').value = data.vision_mode || 'auto';
-        if ($('setting-show-thinking')) $('setting-show-thinking').checked = !!data.show_thinking;
-        if (data.show_thinking) localStorage.setItem('showThinking', 'true');
-        applyContextUi(data);
+        if ($('setting-show-thinking')) $('setting-show-thinking').checked = data.show_thinking !== false;
+        if ($('setting-searxng-url')) $('setting-searxng-url').value = data.searxng_url || '';
+        if ($('setting-max-tool-schema-tokens')) $('setting-max-tool-schema-tokens').value = data.max_tool_schema_tokens || '';
+        if (window.CodeChatPrivacy) CodeChatPrivacy.populateRuntimeChoices(data);
+        localStorage.setItem('showThinking', data.show_thinking === false ? 'false' : 'true');
+        await applyContextUi(data);
         $('settings-modal').style.display = 'flex';
         const badge = document.querySelector('.model-badge');
         if (badge) badge.textContent = data.model || '';
@@ -1078,7 +1254,8 @@
             model: (() => {
                 const typed = $('setting-model') ? $('setting-model').value : '';
                 const local = $('setting-local-model') ? $('setting-local-model').value : '';
-                if (typed && typed !== local && typed !== 'ornith-uncensored' && typed !== 'unbound-v2') return typed;
+                const privateChat = window.CodeChatPrivacy && CodeChatPrivacy.isPrivate();
+                if (!privateChat && typed && typed !== local) return typed;
                 return local || typed;
             })(),
             temperature: $('setting-temperature').value,
@@ -1087,9 +1264,12 @@
             max_tool_rounds: $('setting-max-tool-rounds').value,
             command_timeout_sec: $('setting-command-timeout').value,
             vision_mode: $('setting-vision-mode').value,
-            show_thinking: $('setting-show-thinking') ? $('setting-show-thinking').checked : false
+            show_thinking: $('setting-show-thinking') ? $('setting-show-thinking').checked : true,
+            searxng_url: $('setting-searxng-url') ? $('setting-searxng-url').value : '',
+            max_tool_schema_tokens: $('setting-max-tool-schema-tokens') ? $('setting-max-tool-schema-tokens').value : ''
         };
         localStorage.setItem('showThinking', payload.show_thinking ? 'true' : 'false');
+        document.querySelectorAll('.thinking-block').forEach(block => { block.open = !!payload.show_thinking; });
         if ($('setting-api-key').value) payload.api_key = $('setting-api-key').value;
         const currentModel = $('model-select') ? $('model-select').value : '';
         const currentContext = $('context-size-select') ? $('context-size-select').value : '';
@@ -1114,7 +1294,7 @@
             $('settings-modal').style.display = 'none';
             const badge = document.querySelector('.model-badge');
             if (badge) badge.textContent = data.model || '';
-            applyContextUi(data);
+            await applyContextUi(data);
             showToast('Settings saved', 'success');
             refreshBudget();
         } catch (err) {
@@ -1175,11 +1355,13 @@
             });
         }
         refreshRuntime().then(data => {
+            if (window.CodeChatPrivacy) CodeChatPrivacy.populateRuntimeChoices(data);
             if (data && data.reloading) waitForRuntimeReady();
-        }).catch(() => {});
+        }).catch((err) => { showToast(err.message || 'Runtime status unavailable', 'error'); });
+        if (localStorage.getItem('showThinking') == null) localStorage.setItem('showThinking', 'true');
         if ($('toggle-thinking')) {
             $('toggle-thinking').addEventListener('click', () => {
-                const next = localStorage.getItem('showThinking') === 'true' ? 'false' : 'true';
+                const next = thinkingExpanded() ? 'false' : 'true';
                 localStorage.setItem('showThinking', next);
                 document.querySelectorAll('.thinking-block').forEach(block => { block.open = next === 'true'; });
                 document.querySelectorAll('.message-content').forEach(contentEl => {
@@ -1188,7 +1370,9 @@
             });
         }
         fetch('/settings').then(resp => resp.json()).then(data => {
-            if (data.show_thinking) localStorage.setItem('showThinking', 'true');
+            if (localStorage.getItem('showThinking') == null) {
+                localStorage.setItem('showThinking', data.show_thinking === false ? 'false' : 'true');
+            }
             if ($('budget-window')) $('budget-window').textContent = data.server_context || data.context_window || 0;
         }).catch(() => {});
         refreshBudget();
@@ -1203,8 +1387,12 @@
         refreshBudget,
         reloadPending,
         onConversationShown,
+        showSessionPlan: (session) => renderSessionPlan((session && session.plan) || session || [], true),
         stopConversationRun: (conversationId) => stopRun(conversationId),
         isConversationRunning: (conversationId) => !!getRun(conversationId),
-        runInProgress
+        runInProgress,
+        renderThinking,
+        toolLabel,
+        thinkingExpanded
     };
 })();

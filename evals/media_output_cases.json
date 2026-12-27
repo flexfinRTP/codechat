@@ -32,7 +32,8 @@
   {
     "id": "youtube-url",
     "input": "Reference: https://www.youtube.com/watch?v=dQw4w9WgXcQ",
-    "must_include": ["youtube-nocookie.com/embed/dQw4w9WgXcQ", "chat-embed-frame"]
+    "must_include": ["chat-remote-anchor", "https://www.youtube.com/watch?v=dQw4w9WgXcQ"],
+    "must_exclude": ["chat-embed-frame", "youtube-nocookie.com/embed"]
   },
   {
     "id": "html-preview",
@@ -64,5 +65,11 @@
     "id": "apply-path-preserved",
     "input": "```python:app.py\nprint('ok')\n```",
     "must_include": ["inline-apply-btn", "app.py"]
+  },
+  {
+    "id": "remote-image-link-only",
+    "input": "Shot: ![Logo](https://cdn.example.com/logo.png)",
+    "must_include": ["chat-remote-anchor", "https://cdn.example.com/logo.png"],
+    "must_exclude": ["<img", "chat-image"]
   }
 ]

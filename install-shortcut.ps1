@@ -2,9 +2,10 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $desktop = [Environment]::GetFolderPath("Desktop")
 $shortcutPath = Join-Path $desktop "CodeChat.lnk"
+$exe = Join-Path $root "CodeChat.exe"
 $pythonw = Join-Path $root "venv\Scripts\pythonw.exe"
 $bat = Join-Path $root "start-codechat.bat"
-$target = if (Test-Path $pythonw) { $pythonw } else { $bat }
+$target = if (Test-Path $exe) { $exe } elseif (Test-Path $pythonw) { $pythonw } else { $bat }
 
 $shell = New-Object -ComObject WScript.Shell
 $shortcut = $shell.CreateShortcut($shortcutPath)

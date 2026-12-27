@@ -112,6 +112,20 @@ class ConversationDatabase:
                     'TEXT',
                     'NULL'
                 )
+                cursor.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS private_workspace_paths (
+                        workspace_path TEXT NOT NULL,
+                        file_path TEXT NOT NULL,
+                        conversation_id INTEGER,
+                        recorded_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                        PRIMARY KEY (workspace_path, file_path)
+                    )
+                    """
+                )
+                cursor.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_private_ws ON private_workspace_paths(workspace_path)"
+                )
 
                 # Perform migrations
                 for table_migration in migrations:
@@ -231,6 +245,20 @@ class ConversationDatabase:
                 cursor.execute('CREATE INDEX IF NOT EXISTS idx_msg_conv ON messages(conversation_id)')
                 cursor.execute('CREATE INDEX IF NOT EXISTS idx_ctx_conv ON project_contexts(conversation_id)')
                 cursor.execute('CREATE INDEX IF NOT EXISTS idx_art_conv ON code_artifacts(conversation_id)')
+                cursor.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS private_workspace_paths (
+                        workspace_path TEXT NOT NULL,
+                        file_path TEXT NOT NULL,
+                        conversation_id INTEGER,
+                        recorded_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                        PRIMARY KEY (workspace_path, file_path)
+                    )
+                    """
+                )
+                cursor.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_private_ws ON private_workspace_paths(workspace_path)"
+                )
                 
                 self.logger.info("Database initialized successfully")
         except Exception as e:
@@ -242,12 +270,18 @@ class ConversationDatabase:
         Create a new conversation with metadata and optional workspace support
         """
         try:
+            payload = dict(metadata or {})
+            mode = payload.get("mode")
+            if not isinstance(mode, str) or mode.strip().lower() not in ("private", "connected"):
+                payload["mode"] = "private"
+            else:
+                payload["mode"] = mode.strip().lower()
             with self.get_connection() as conn:
                 cursor = conn.cursor()
                 cursor.execute('''
                     INSERT INTO conversations (name, created_at, workspace_path, metadata)
                     VALUES (?, datetime('now'), ?, ?)
-                ''', (name, workspace_path, json.dumps(metadata or {})))
+                ''', (name, workspace_path, json.dumps(payload)))
                 return cursor.lastrowid
         except Exception as e:
             self.logger.error(f"Failed to create conversation: {str(e)}")
@@ -285,6 +319,163 @@ class ConversationDatabase:
                 return cursor.rowcount > 0
         except Exception as e:
             self.logger.error(f"Failed to delete conversation {conversation_id}: {str(e)}")
+            raise
+
+    def get_conversation_metadata(self, conversation_id: int) -> Dict[str, Any]:
+        try:
+            with self.get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute('''
+                    SELECT metadata FROM conversations
+                    WHERE id = ? AND is_deleted = 0
+                ''', (conversation_id,))
+                result = cursor.fetchone()
+                if not result:
+                    return {}
+                try:
+                    data = json.loads(result["metadata"] or "{}")
+                except json.JSONDecodeError:
+                    data = {}
+                return data if isinstance(data, dict) else {}
+        except Exception as e:
+            self.logger.error(f"Failed to get conversation metadata {conversation_id}: {str(e)}")
+            raise
+
+    def conversation_mode(self, conversation_id: int) -> str:
+        metadata = self.get_conversation_metadata(conversation_id)
+        mode = metadata.get("mode")
+        if isinstance(mode, str) and mode.strip().lower() == "connected":
+            return "connected"
+        return "private"
+
+    def conversation_is_empty(self, conversation_id: int) -> bool:
+        try:
+            with self.get_connection() as conn:
+                cursor = conn.cursor()
+                messages = cursor.execute(
+                    "SELECT 1 FROM messages WHERE conversation_id = ? LIMIT 1",
+                    (conversation_id,),
+                ).fetchone()
+                if messages:
+                    return False
+                contexts = cursor.execute(
+                    "SELECT 1 FROM project_contexts WHERE conversation_id = ? LIMIT 1",
+                    (conversation_id,),
+                ).fetchone()
+                if contexts is not None:
+                    return False
+            metadata = self.get_conversation_metadata(conversation_id)
+            if metadata.get("mode_locked"):
+                return False
+            return True
+        except Exception as e:
+            self.logger.error(f"Failed to inspect conversation {conversation_id}: {str(e)}")
+            raise
+
+    def lock_conversation_mode(self, conversation_id: int) -> None:
+        self.update_conversation_metadata(conversation_id, {"mode_locked": True})
+
+    def set_conversation_mode(self, conversation_id: int, mode: str) -> Dict[str, Any]:
+        wanted = "connected" if str(mode or "").strip().lower() == "connected" else "private"
+        if not self.conversation_is_empty(conversation_id):
+            raise PermissionError("Mode can only change on an empty chat")
+        current = self.get_conversation_metadata(conversation_id)
+        current["mode"] = wanted
+        try:
+            with self.get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute(
+                    '''
+                    UPDATE conversations
+                    SET metadata = ?, last_updated = datetime('now')
+                    WHERE id = ? AND is_deleted = 0
+                    ''',
+                    (json.dumps(current), conversation_id),
+                )
+                if cursor.rowcount <= 0:
+                    raise KeyError(f"Conversation {conversation_id} not found")
+            return current
+        except Exception as e:
+            self.logger.error(f"Failed to set conversation mode {conversation_id}: {str(e)}")
+            raise
+
+    def update_conversation_metadata(self, conversation_id: int, patch: Dict[str, Any]) -> Dict[str, Any]:
+        current = self.get_conversation_metadata(conversation_id)
+        preserved_mode = current.get("mode")
+        incoming = dict(patch or {})
+        incoming.pop("mode", None)
+        current.update(incoming)
+        if isinstance(preserved_mode, str) and preserved_mode.strip():
+            current["mode"] = preserved_mode.strip().lower() if preserved_mode.strip().lower() in ("private", "connected") else "private"
+        elif "mode" not in current:
+            current["mode"] = "private"
+        try:
+            with self.get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute('''
+                    UPDATE conversations
+                    SET metadata = ?, last_updated = datetime('now')
+                    WHERE id = ? AND is_deleted = 0
+                ''', (json.dumps(current), conversation_id))
+            return current
+        except Exception as e:
+            self.logger.error(f"Failed to update conversation metadata {conversation_id}: {str(e)}")
+            raise
+
+    def record_private_path(self, workspace_path: str, file_path: str, conversation_id: Optional[int] = None) -> None:
+        workspace = str(workspace_path or "").strip()
+        path = str(file_path or "").strip()
+        if not workspace or not path:
+            return
+        try:
+            with self.get_connection() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO private_workspace_paths (workspace_path, file_path, conversation_id)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(workspace_path, file_path) DO UPDATE SET
+                        conversation_id = excluded.conversation_id,
+                        recorded_at = CURRENT_TIMESTAMP
+                    """,
+                    (workspace, path, conversation_id),
+                )
+        except Exception as e:
+            self.logger.error(f"Failed to record private path: {str(e)}")
+            raise
+
+    def workspace_used_privately(self, workspace_path: str) -> bool:
+        workspace = str(workspace_path or "").strip()
+        if not workspace:
+            return False
+        try:
+            with self.get_connection() as conn:
+                row = conn.execute(
+                    "SELECT 1 FROM private_workspace_paths WHERE workspace_path = ? LIMIT 1",
+                    (workspace,),
+                ).fetchone()
+                return row is not None
+        except Exception as e:
+            self.logger.error(f"Failed to inspect private workspace: {str(e)}")
+            raise
+
+    def list_private_paths(self, workspace_path: str, limit: int = 20) -> List[str]:
+        workspace = str(workspace_path or "").strip()
+        if not workspace:
+            return []
+        try:
+            with self.get_connection() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT file_path FROM private_workspace_paths
+                    WHERE workspace_path = ?
+                    ORDER BY recorded_at DESC
+                    LIMIT ?
+                    """,
+                    (workspace, int(limit)),
+                ).fetchall()
+            return [row["file_path"] for row in rows]
+        except Exception as e:
+            self.logger.error(f"Failed to list private paths: {str(e)}")
             raise
 
     def get_conversation_name(self, conversation_id: int) -> Optional[str]:
@@ -442,7 +633,20 @@ class ConversationDatabase:
                     ORDER BY last_updated DESC 
                     LIMIT ?
                 ''', (limit,))
-                return [dict(row) for row in cursor.fetchall()]
+                rows = []
+                for row in cursor.fetchall():
+                    item = dict(row)
+                    metadata = {}
+                    try:
+                        parsed = json.loads(item.get("metadata") or "{}")
+                        if isinstance(parsed, dict):
+                            metadata = parsed
+                    except json.JSONDecodeError:
+                        metadata = {}
+                    mode = metadata.get("mode")
+                    item["mode"] = "connected" if isinstance(mode, str) and mode.strip().lower() == "connected" else "private"
+                    rows.append(item)
+                return rows
         except Exception as e:
             self.logger.error(f"Failed to get conversation history: {str(e)}")
             raise
@@ -565,7 +769,15 @@ class ConversationDatabase:
                     SET workspace_path = ?, last_updated = datetime('now')
                     WHERE id = ? AND is_deleted = 0
                 ''', (workspace_path, conversation_id))
-                return cursor.rowcount > 0
+                changed = cursor.rowcount > 0
+            if changed:
+                metadata = self.get_conversation_metadata(conversation_id)
+                if metadata.get("workspace_confirmed"):
+                    metadata.pop("workspace_confirmed", None)
+                    self.update_conversation_metadata(
+                        conversation_id, {"workspace_confirmed": False}
+                    )
+            return changed
         except Exception as e:
             self.logger.error(f"Failed to set workspace for conversation {conversation_id}: {str(e)}")
             raise

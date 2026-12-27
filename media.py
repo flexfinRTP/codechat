@@ -90,16 +90,39 @@ def _strip_file_url(raw: str) -> str:
     return unquote(value)
 
 
-def resolve_media_path(path: str, workspace: Optional[str] = None) -> Path:
+def _is_within(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root.resolve())
+        return True
+    except (ValueError, OSError, RuntimeError):
+        return False
+
+
+def resolve_media_path(
+    path: str,
+    workspace: Optional[str] = None,
+    allowed_roots: Optional[list] = None,
+) -> Path:
     """Resolve a user-supplied media path against an optional workspace."""
     raw = _strip_file_url(path or "")
     if not raw:
         raise ValueError("Path is required")
+    from paths import reject_network_path
 
+    reject_network_path(path or "")
+    reject_network_path(raw)
+    if workspace:
+        reject_network_path(workspace)
     candidate = Path(raw)
     if not candidate.is_absolute() and workspace:
         candidate = Path(workspace) / raw
-    return candidate.resolve()
+    resolved = candidate.resolve()
+    reject_network_path(str(resolved))
+    if allowed_roots is not None:
+        roots = [Path(root) for root in allowed_roots if root]
+        if not any(_is_within(resolved, root) for root in roots):
+            raise ValueError("Path is outside the workspace")
+    return resolved
 
 
 def media_payload(path: Path, kind: Optional[str] = None) -> dict:

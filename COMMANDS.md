@@ -1,6 +1,19 @@
+Most people can skip this page. Double-click CodeChat.exe to start.
+For a first chat, open docs/START_HERE.md.
+The rest of this file is a copy-paste list for install, start, stop, status, tests, and builds.
+Keep a terminal open when you run these commands.
+Everyday start steps live in START_HERE. This list is for power users.
+
 # First-time CodeChat install
 python -m venv venv
 .\venv\Scripts\python.exe -m pip install -r requirements.txt
+.\venv\Scripts\python.exe install.py --connected
+.\venv\Scripts\python.exe install.py --local-only
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -LocalOnly
+
+# Offline bundle (current platform wheels + optional model files)
+.\venv\Scripts\python.exe build_offline_bundle.py --output .\offline-bundle --local-only --model D:\models\model.gguf --mmproj D:\models\mmproj.gguf --llama-dir D:\llm\llama.cpp
+.\venv\Scripts\python.exe install.py --from-bundle .\offline-bundle --offline --wheelhouse .\offline-bundle\wheelhouse --local-only
 
 # Start the saved local model
 powershell -ExecutionPolicy Bypass -File .\start-model.ps1
@@ -24,6 +37,7 @@ powershell -ExecutionPolicy Bypass -File .\start-codechat.ps1
 
 # Build the portable Windows exe (no installer)
 powershell -ExecutionPolicy Bypass -File .\build-exe.ps1
+powershell -ExecutionPolicy Bypass -File .\build-exe.ps1 -LocalOnly
 
 # Build the portable macOS app or Linux program
 bash ./build-exe.sh
@@ -68,7 +82,8 @@ Get-NetTCPConnection -LocalPort 5000 -State Listen -ErrorAction SilentlyContinue
 ffmpeg -version
 
 # Run unit tests
-.\venv\Scripts\python.exe -m unittest tests.test_media tests.test_workspace_media tests.test_harness tests.test_runtime tests.test_offline
+.\venv\Scripts\python.exe -m unittest discover -s tests -q
+.\venv\Scripts\python.exe -m unittest tests.test_install -q
 
 # Run evals
 .\venv\Scripts\python.exe evals\harness_eval.py

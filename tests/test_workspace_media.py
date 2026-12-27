@@ -3,6 +3,7 @@ import unittest
 from pathlib import Path
 
 from app import app
+from security import flask_test_client, register_workspace
 
 
 PNG_1X1 = (
@@ -14,9 +15,10 @@ PNG_1X1 = (
 
 class WorkspaceMediaRouteTests(unittest.TestCase):
     def setUp(self):
-        self.client = app.test_client()
+        self.client = flask_test_client(app)
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
+        register_workspace(str(self.root))
         self.image = self.root / "still.png"
         self.video = self.root / "clip.mp4"
         self.audio = self.root / "track.mp3"
@@ -77,6 +79,17 @@ class WorkspaceMediaRouteTests(unittest.TestCase):
         self.assertEqual(items["clip.mp4"]["media_kind"], "video")
         self.assertEqual(items["still.png"]["media_kind"], "image")
         self.assertFalse(items["clip.mp4"]["is_binary"])
+
+    def test_browse_skips_sqlite_sidecars_and_missing_files(self):
+        sidecar = self.root / "conversations.db-shm"
+        sidecar.write_bytes(b"wal-index")
+        response = self.client.get("/browse", query_string={"path": str(self.root)})
+        self.assertEqual(response.status_code, 200)
+        names = [item["name"] for item in response.get_json()["items"]]
+        self.assertNotIn("conversations.db-shm", names)
+        sidecar.unlink()
+        gone = self.client.get("/browse", query_string={"path": str(self.root)})
+        self.assertEqual(gone.status_code, 200)
 
 
 if __name__ == "__main__":

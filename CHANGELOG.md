@@ -1,5 +1,86 @@
 # Changelog
 
+## [2026-12-27] - Private install default
+
+### Changed
+- **Install default**: A normal install starts private. Network stays off until a chat turns Private mode off and confirms. `--local-only` still locks that toggle
+- **Remote links**: Opening an outside link uses the same warning modal as turning off Private mode
+
+## [2026-12-27] - Connected chat confirmation
+
+### Added
+- **Connected confirm**: Turning off Private mode asks first. The chat warns that outside tools and networks can read or record it, and that CodeChat is not collecting it
+
+## [2026-12-27] - Media seeing, replay, and start docs
+
+### Changed
+- **Media seeing**: The agent can look at images and video with `read_file` when the loaded model reports those inputs. Later turns still see recently viewed media, up to the replay limit
+- **Docs**: README, START_HERE, and COMMANDS now start with one-click Windows launch and plain first-chat steps
+
+## [2026-12-27] - Private mode install and offline bundle
+
+### Added
+- **Private mode**: Default chats stay on local GGUF files. Connected chats can use approved MCP, skills, AGENTS.md, and self-hosted SearXNG
+- **Local-only install**: `install.py --local-only` writes `install.json`; a later `--connected` rerun cannot silently downgrade it
+- **Offline bundle**: `build_offline_bundle.py` stores wheels, source, optional GGUF/mmproj and llama-server files, and a SHA-256 manifest the installer verifies
+- **Frozen local-only**: `CodeChat.exe --local-only` or a `local_only.marker` writes the local-only profile next to the exe
+- **Desktop window**: WebView2 starts with private storage and Chromium flags that disable background networking, component updates, pings, and SmartScreen
+
+### Changed
+- **Windows shell**: Private chats still run commands with a warning banner. The Windows shell is not network-sandboxed; recognized network commands are refused as a best-effort filter
+
+## [2026-12-27] - Long-chat hardening
+
+### Added
+- **Stall watchdog**: A silent model stream is retried or resumed from the partial reply, and Stop works while it is silent
+- **Loop guard**: An identical tool call warns at 3 repeats and ends the tool loop at 5
+- **append_file**: Large files can be written in parts
+- **Turn summaries**: Older turns that leave the context window are summarized by the model and reused in later turns
+- **Work digest**: The next turn sees what the previous one did with tools
+- **Live command output**: A running command shows its latest output in the chat and the run banner
+- **Stoppable commands**: Stop kills a running command and its child processes within a second, and the chat is ready for the next prompt
+
+### Changed
+- **Prompt limits**: File tree, context files, and earlier code artifacts are capped to a share of the context window
+- **Compaction**: Old tool-call arguments and results are cleared first, and the current task is never cut
+
+### Fixed
+- **Stop and disconnect**: The partial reply, thinking, tool steps, and plan are saved
+- **Cut-off tool calls**: A truncated call is rejected instead of running with empty arguments
+- **Continued files**: Output resumed after the length limit is joined without breaking code
+
+## [2026-12-25] - Always-visible thinking and tool activity
+
+### Changed
+- **Live activity**: Thinking, tool steps, and the current run status stay visible in the open chat for the whole turn
+- **Thinking blocks**: Saved and streaming reasoning stay on the message, expanded by default
+- **Qwen4 launch**: Qwen4 starts with reasoning on and DeepSeek-style reasoning output, matching Ornith
+
+### Fixed
+- **Hidden thinking**: Live reasoning no longer depends on the old Show thinking toggle being on
+- **Prefill tags**: Thinking that ends with `</think>` and no opening tag is still captured
+- **Wrap-up reasoning**: The final wrap-up pass now streams and saves reasoning the same way as earlier rounds
+
+## [2026-12-25] - Non-blocking per-chat run banner
+
+### Changed
+- **Run stats**: The live Time, Step, Out, Speed, and Context stats now sit in a thin banner under the chat header for the open chat
+- **Chat switching**: Opening another conversation no longer covers that chat with the running HUD
+
+### Fixed
+- **SQLite sidecars**: Switching chats while a run is writing no longer fails when `conversations.db-shm` disappears during a file-tree refresh
+
+## [2026-12-24] - Long-session memory, summaries, and task lists
+
+### Added
+- **Session memory**: Each chat keeps a goal, conversation summary, files touched, and task list in SQLite so later turns still know the work after older messages leave the live window
+- **History summaries**: When context fills, CodeChat summarizes dropped turns into session memory instead of only deleting them
+- **Task lists**: `update_plan` now tracks pending, in_progress, done, and cancelled steps, merges updates, and shows the open list above the chat box
+- **Resume**: Unfinished todos reload on the next turn, including after a cutoff, so the agent can continue without the user restating the plan
+
+### Fixed
+- **System trim**: Context caching keeps session memory and the current task list when the system prompt has to shrink
+
 ## [2026-12-24] - Background chats and review sidebar
 
 ### Added

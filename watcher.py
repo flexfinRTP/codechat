@@ -72,6 +72,9 @@ class WorkspaceWatcher:
             for root, dirs, files in os.walk(workspace):
                 dirs[:] = [name for name in dirs if name not in IGNORE_DIRS and not name.startswith(".")]
                 for name in files:
+                    lowered = name.lower()
+                    if lowered.endswith(("-shm", "-wal", "-journal")):
+                        continue
                     path = Path(root) / name
                     try:
                         stat = path.stat()

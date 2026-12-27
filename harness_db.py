@@ -108,24 +108,17 @@ class HarnessDatabase:
             return cursor.lastrowid
 
     def list_checkpoints(self, conversation_id: Optional[int] = None, limit: int = 50) -> List[Dict]:
+        if not conversation_id:
+            return []
         with self.db.get_connection() as conn:
-            if conversation_id:
-                rows = conn.execute(
-                    """
-                    SELECT id, conversation_id, path, existed, created_at
-                    FROM checkpoints WHERE conversation_id = ?
-                    ORDER BY id DESC LIMIT ?
-                    """,
-                    (conversation_id, limit),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    """
-                    SELECT id, conversation_id, path, existed, created_at
-                    FROM checkpoints ORDER BY id DESC LIMIT ?
-                    """,
-                    (limit,),
-                ).fetchall()
+            rows = conn.execute(
+                """
+                SELECT id, conversation_id, path, existed, created_at
+                FROM checkpoints WHERE conversation_id = ?
+                ORDER BY id DESC LIMIT ?
+                """,
+                (conversation_id, limit),
+            ).fetchall()
         return [dict(row) for row in rows]
 
     def get_checkpoint(self, checkpoint_id: int) -> Optional[Dict]:

@@ -44,10 +44,26 @@
         return workspace.replace(/[\\/]$/, '') + sep + relative.replace(/^[\\/]/, '');
     }
 
+    function isRemoteHttp(src) {
+        return /^https?:\/\//i.test(String(src || '').trim());
+    }
+
+    function isPrivateMode(options) {
+        if (options && options.mode === 'connected') return false;
+        if (options && options.mode === 'private') return true;
+        if (options && options.privateMode === false) return false;
+        if (options && options.privateMode === true) return true;
+        if (root.CodeChatPrivacy && typeof root.CodeChatPrivacy.isPrivate === 'function') {
+            return root.CodeChatPrivacy.isPrivate();
+        }
+        return true;
+    }
+
     function mediaUrl(src, workspacePath) {
         const value = String(src || '').trim();
         if (!value) return '';
-        if (/^(https?:|data:|blob:)/i.test(value)) return value;
+        if (/^(data:|blob:)/i.test(value)) return value;
+        if (isRemoteHttp(value)) return value;
         if (value.indexOf('/workspace-media') === 0 || value.indexOf('/workspace-image') === 0) return value;
 
         let path = value.replace(/^file:\/\//i, '');
@@ -70,37 +86,44 @@
         return match ? match[1] : null;
     }
 
-    function renderHostedVideo(url, caption) {
-        const yt = youtubeId(url);
-        if (yt) {
-            return (
-                '<div class="chat-media-container chat-video-container">' +
-                '<iframe class="chat-embed-frame" src="https://www.youtube-nocookie.com/embed/' + escapeHtml(yt) +
-                '" title="' + escapeHtml(caption || 'YouTube video') +
-                '" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture" allowfullscreen loading="lazy"></iframe>' +
-                (caption ? '<span class="chat-media-caption">' + escapeHtml(caption) + '</span>' : '') +
-                '</div>'
-            );
-        }
-        const vim = vimeoId(url);
-        if (vim) {
-            return (
-                '<div class="chat-media-container chat-video-container">' +
-                '<iframe class="chat-embed-frame" src="https://player.vimeo.com/video/' + escapeHtml(vim) +
-                '" title="' + escapeHtml(caption || 'Vimeo video') +
-                '" allow="autoplay; fullscreen; picture-in-picture" allowfullscreen loading="lazy"></iframe>' +
-                (caption ? '<span class="chat-media-caption">' + escapeHtml(caption) + '</span>' : '') +
-                '</div>'
-            );
-        }
-        return null;
+    function renderRemoteReference(url, caption, options) {
+        const href = String(url || '').trim();
+        if (!href) return '';
+        const label = caption || href;
+        const privateMode = isPrivateMode(options);
+        const safeUrl = escapeHtml(href);
+        const safeLabel = escapeHtml(label);
+        const confirmAttr = privateMode ? ' data-remote-confirm="1"' : '';
+        const target = privateMode ? '' : ' target="_blank" rel="noopener noreferrer"';
+        const hint = privateMode
+            ? 'Remote content stays blocked in Private mode'
+            : 'Opens in the system browser; CodeChat does not load remote media';
+        return (
+            '<div class="chat-media-container chat-remote-link">' +
+            '<a class="chat-remote-anchor" href="' + safeUrl + '"' + target + confirmAttr +
+            ' title="' + escapeHtml(hint) + '">' + safeLabel + '</a>' +
+            '<span class="chat-media-caption">' + safeUrl + '</span></div>'
+        );
     }
 
-    function renderMediaEmbed(kind, src, caption, workspacePath) {
-        const hosted = renderHostedVideo(src, caption);
+    function renderHostedVideo(url, caption, options) {
+        const yt = youtubeId(url);
+        const vim = vimeoId(url);
+        if (!yt && !vim) return null;
+        return renderRemoteReference(url, caption || (yt ? 'YouTube video' : 'Vimeo video'), options);
+    }
+
+    function renderMediaEmbed(kind, src, caption, workspacePath, options) {
+        const hosted = renderHostedVideo(src, caption, options);
         if (hosted) return hosted;
+        if (isRemoteHttp(src)) {
+            return renderRemoteReference(src, caption, options);
+        }
 
         const url = mediaUrl(src, workspacePath);
+        if (isRemoteHttp(url)) {
+            return renderRemoteReference(url, caption || src, options);
+        }
         const label = caption || String(src).split(/[/\\]/).pop() || kind;
         const safeSrc = escapeHtml(src);
         const safeUrl = escapeHtml(url);
@@ -204,7 +227,7 @@
         );
     }
 
-    function renderHtmlPreview(block, index, Prism) {
+    function renderHtmlPreview(block, index, Prism, options) {
         const lang = String(block.lang || 'html').toLowerCase();
         let srcdoc = block.code;
         if (lang === 'svg' && !/<html[\s>]/i.test(block.code)) {
@@ -212,11 +235,12 @@
                 block.code + '</body></html>';
         }
         const source = renderStandardCode(block, index, Prism);
+        const sandbox = isPrivateMode(options) ? '' : 'allow-scripts';
         return (
             '<div class="inline-code-block rich-preview-block" data-preview-block="html">' +
             previewToggleHeader(block, index, 'html') +
             '<div class="rich-preview-pane" data-pane="preview">' +
-            '<iframe class="html-preview-frame" sandbox="allow-scripts" referrerpolicy="no-referrer" srcdoc="' +
+            '<iframe class="html-preview-frame" sandbox="' + sandbox + '" referrerpolicy="no-referrer" srcdoc="' +
             escapeHtml(srcdoc) + '"></iframe></div>' +
             '<div class="rich-preview-pane" data-pane="source" hidden>' + source + '</div>' +
             '</div>'
@@ -254,7 +278,7 @@
     function renderCodeBlock(block, index, options) {
         const lang = String(block.lang || 'text').toLowerCase();
         if (lang === 'mermaid') return renderMermaid(block, index, options.Prism);
-        if (lang === 'html' || lang === 'htm' || lang === 'svg') return renderHtmlPreview(block, index, options.Prism);
+        if (lang === 'html' || lang === 'htm' || lang === 'svg') return renderHtmlPreview(block, index, options.Prism, options);
         if (lang === 'markdown' || lang === 'md') return renderMarkdownPreview(block, index, options);
         return renderStandardCode(block, index, options.Prism);
     }
@@ -281,34 +305,38 @@
         });
 
         formatted = formatted.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, function (match, alt, src) {
-            const hosted = renderHostedVideo(src, alt);
+            const hosted = renderHostedVideo(src, alt, options);
             if (hosted) return takePlaceholder(embeds, hosted);
+            if (isRemoteHttp(src)) return takePlaceholder(embeds, renderRemoteReference(src, alt, options));
             const kind = classifyMedia(src);
             if (!kind) return match;
-            return takePlaceholder(embeds, renderMediaEmbed(kind, src, alt, workspacePath));
+            return takePlaceholder(embeds, renderMediaEmbed(kind, src, alt, workspacePath, options));
         });
 
         formatted = formatted.replace(/\[([^\]]+)\]\(([^)]+)\)/g, function (match, label, src) {
-            const hosted = renderHostedVideo(src, label);
+            const hosted = renderHostedVideo(src, label, options);
             if (hosted) return takePlaceholder(embeds, hosted);
+            if (isRemoteHttp(src) && classifyMedia(src)) {
+                return takePlaceholder(embeds, renderRemoteReference(src, label, options));
+            }
             const kind = classifyMedia(src);
             if (!kind) return match;
-            return takePlaceholder(embeds, renderMediaEmbed(kind, src, label, workspacePath));
+            return takePlaceholder(embeds, renderMediaEmbed(kind, src, label, workspacePath, options));
         });
 
         formatted = formatted.replace(/https?:\/\/[^\s<>"']+/gi, function (url) {
-            const hosted = renderHostedVideo(url, '');
+            const hosted = renderHostedVideo(url, '', options);
             if (hosted) return takePlaceholder(embeds, hosted);
             const kind = classifyMedia(url);
             if (!kind) return url;
-            return takePlaceholder(embeds, renderMediaEmbed(kind, url, '', workspacePath));
+            return takePlaceholder(embeds, renderRemoteReference(url, '', options));
         });
 
         const bareMedia = new RegExp('(^|[\\s>(])((?:[A-Za-z]:[\\\\/]|\\\\\\\\|\\.{1,2}[\\\\/]|/)?[^\\s`"\'<>|*?]+\\.(?:' + MEDIA_EXT_PATTERN + '))(?=$|[\\s<).,;:!?])', 'gi');
         formatted = formatted.replace(bareMedia, function (match, prefix, src) {
             const kind = classifyMedia(src);
             if (!kind) return match;
-            return prefix + takePlaceholder(embeds, renderMediaEmbed(kind, src, '', workspacePath));
+            return prefix + takePlaceholder(embeds, renderMediaEmbed(kind, src, '', workspacePath, options));
         });
 
         if (markedLib && typeof markedLib.parse === 'function') {
@@ -321,15 +349,24 @@
         formatted = formatted.replace(/<img\b([^>]*?)src=["']([^"']+)["']([^>]*)>/gi, function (match, pre, src, post) {
             const kind = classifyMedia(src) || 'image';
             const altMatch = (pre + post).match(/alt=["']([^"']*)["']/i);
-            return renderMediaEmbed(kind, src, altMatch ? altMatch[1] : '', workspacePath);
+            if (isRemoteHttp(src)) return renderRemoteReference(src, altMatch ? altMatch[1] : '', options);
+            return renderMediaEmbed(kind, src, altMatch ? altMatch[1] : '', workspacePath, options);
         });
 
         formatted = formatted.replace(/<a\b([^>]*?)href=["']([^"']+)["']([^>]*)>([\s\S]*?)<\/a>/gi, function (match, pre, href, post, label) {
-            const hosted = renderHostedVideo(href, label.replace(/<[^>]+>/g, ''));
+            const hosted = renderHostedVideo(href, label.replace(/<[^>]+>/g, ''), options);
             if (hosted) return hosted;
+            if (isRemoteHttp(href) && classifyMedia(href)) {
+                return renderRemoteReference(href, label.replace(/<[^>]+>/g, ''), options);
+            }
             const kind = classifyMedia(href);
-            if (!kind) return match;
-            return renderMediaEmbed(kind, href, label.replace(/<[^>]+>/g, ''), workspacePath);
+            if (!kind) {
+                if (isRemoteHttp(href) && isPrivateMode(options)) {
+                    return '<a href="' + escapeHtml(href) + '" data-remote-confirm="1">' + label + '</a>';
+                }
+                return match;
+            }
+            return renderMediaEmbed(kind, href, label.replace(/<[^>]+>/g, ''), workspacePath, options);
         });
 
         codeBlocks.forEach(function (block, i) {
@@ -363,6 +400,21 @@
             });
         });
 
+        rootEl.querySelectorAll('a[data-remote-confirm="1"]').forEach(function (anchor) {
+            if (anchor.dataset.bound === '1') return;
+            anchor.dataset.bound = '1';
+            anchor.addEventListener('click', function (event) {
+                event.preventDefault();
+                const href = anchor.getAttribute('href') || '';
+                const ask = root.CodeChatPrivacy && root.CodeChatPrivacy.confirmRemote
+                    ? root.CodeChatPrivacy.confirmRemote(href)
+                    : Promise.resolve(false);
+                ask.then(function (ok) {
+                    if (ok && href) root.open(href, '_blank', 'noopener,noreferrer');
+                });
+            });
+        });
+
         if (root.mermaid && typeof root.mermaid.run === 'function') {
             const nodes = rootEl.querySelectorAll('.mermaid');
             if (nodes.length) {
@@ -381,7 +433,8 @@
         formatMessageContent: formatMessageContent,
         hydrate: hydrate,
         escapeHtml: escapeHtml,
-        renderMediaEmbed: renderMediaEmbed
+        renderMediaEmbed: renderMediaEmbed,
+        isRemoteHttp: isRemoteHttp
     };
 
     root.CodeChatEmbed = api;

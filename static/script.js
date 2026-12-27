@@ -74,7 +74,12 @@ function showToast(message, type = 'info', duration = 3000) {
     const toast = document.createElement('div');
     toast.className = `toast toast-${type}`;
     const icons = { success: 'fa-check-circle', error: 'fa-exclamation-circle', info: 'fa-info-circle', warning: 'fa-exclamation-triangle' };
-    toast.innerHTML = `<i class="fas ${icons[type] || icons.info}"></i> <span>${message}</span>`;
+    const icon = document.createElement('i');
+    icon.className = `fas ${icons[type] || icons.info}`;
+    const text = document.createElement('span');
+    text.textContent = message == null ? '' : String(message);
+    toast.appendChild(icon);
+    toast.appendChild(text);
     container.appendChild(toast);
     requestAnimationFrame(() => toast.classList.add('show'));
     setTimeout(() => {
@@ -158,7 +163,6 @@ function setWorkspace(path) {
         workspaceBadge.textContent = `📁 ${folderName}`;
         workspaceBadge.title = path;
         workspaceBadge.style.display = '';
-        loadFileTree(path);
     } else {
         clearWorkspaceBtn.style.display = 'none';
         workspaceBadge.style.display = 'none';
@@ -166,12 +170,17 @@ function setWorkspace(path) {
     }
 
     const convId = currentConversationIdInput.value;
-    if (convId && path) {
+    if (path) {
+        const body = { workspace_path: path };
+        if (convId) body.conversation_id = convId;
         fetch('/set-workspace', {
             method: 'POST',
             headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body: new URLSearchParams({ conversation_id: convId, workspace_path: path })
+            body: new URLSearchParams(body)
+        }).then((resp) => {
+            if (resp.ok && currentWorkspacePath === path) loadFileTree(path);
         });
+        return;
     }
 }
 
@@ -202,7 +211,10 @@ async function openBrowseModal(startPath = '') {
             data.drives.forEach(drive => {
                 const btn = document.createElement('button');
                 btn.className = 'drive-btn';
-                btn.innerHTML = `<i class="fas fa-hdd"></i> <span>${drive.label}</span>`;
+                const driveLabel = document.createElement('span');
+                driveLabel.textContent = drive.label || '';
+                btn.innerHTML = '<i class="fas fa-hdd"></i> ';
+                btn.appendChild(driveLabel);
                 if (drive.free_gb !== undefined) {
                     btn.innerHTML += `<small>${drive.free_gb}GB free</small>`;
                 }
@@ -247,7 +259,10 @@ async function browseModalPath(dirPath) {
             if (!item.is_dir) return;
             const el = document.createElement('div');
             el.className = 'browse-item browse-dir';
-            el.innerHTML = `<i class="fas fa-folder"></i> <span>${item.name}</span>`;
+            const folderName = document.createElement('span');
+            folderName.textContent = item.name || '';
+            el.innerHTML = '<i class="fas fa-folder"></i> ';
+            el.appendChild(folderName);
             el.addEventListener('click', () => browseModalPath(item.path));
             modalFileList.appendChild(el);
         });
@@ -352,11 +367,19 @@ async function loadFileTree(dirPath) {
             }
 
             const sizeStr = item.size !== undefined ? formatFileSize(item.size) : '';
-            el.innerHTML = `
-                <i class="fas ${icon}"></i>
-                <span class="file-name">${item.name}</span>
-                ${sizeStr ? `<span class="file-size">${sizeStr}</span>` : ''}
-            `;
+            const iconEl = document.createElement('i');
+            iconEl.className = `fas ${icon}`;
+            const nameEl = document.createElement('span');
+            nameEl.className = 'file-name';
+            nameEl.textContent = item.name || '';
+            el.appendChild(iconEl);
+            el.appendChild(nameEl);
+            if (sizeStr) {
+                const sizeEl = document.createElement('span');
+                sizeEl.className = 'file-size';
+                sizeEl.textContent = sizeStr;
+                el.appendChild(sizeEl);
+            }
 
             if (item.is_dir) {
                 el.addEventListener('click', () => loadFileTree(item.path));
@@ -411,7 +434,8 @@ function initializeFileTree() {
 
 // ─── Media Viewer ────────────────────────────────────────────────────────────
 function mediaServeUrl(filePath) {
-    if (/^(https?:|data:|blob:)/i.test(filePath)) return filePath;
+    if (/^(data:|blob:)/i.test(filePath)) return filePath;
+    if (/^https?:\/\//i.test(filePath)) return '';
     if (window.CodeChatEmbed) return CodeChatEmbed.mediaUrl(filePath, currentWorkspacePath);
     const params = new URLSearchParams({ path: filePath });
     if (currentWorkspacePath) params.set('workspace', currentWorkspacePath);
@@ -512,6 +536,7 @@ async function openFileViewer(filePath, fileName) {
 
         const language = (data.language || '').toLowerCase();
         if (fileViewerFrame && (language === 'html' || language === 'htm')) {
+            if (window.CodeChatPrivacy) CodeChatPrivacy.applyPreviewSandbox();
             fileViewerFrame.style.display = 'block';
             fileViewerFrame.srcdoc = data.content;
         } else if (fileViewerFrame) {
@@ -817,7 +842,8 @@ function formatMessageContent(content) {
         return CodeChatEmbed.formatMessageContent(content, {
             workspacePath: currentWorkspacePath,
             marked: typeof marked !== 'undefined' ? marked : null,
-            Prism: window.Prism
+            Prism: window.Prism,
+            mode: (window.CodeChatPrivacy && CodeChatPrivacy.currentMode) ? CodeChatPrivacy.currentMode() : 'private'
         });
     }
 
@@ -854,14 +880,55 @@ function createMessageElement(message) {
     contentEl.innerHTML = formatMessageContent(message.content);
 
     const metadata = message.metadata && typeof message.metadata === 'object' ? message.metadata : {};
+    if (metadata.thinking) {
+        contentEl.dataset.thinking = metadata.thinking;
+        const think = document.createElement('details');
+        think.className = 'thinking-block';
+        think.open = !(window.CodeChatHarness && CodeChatHarness.thinkingExpanded) || CodeChatHarness.thinkingExpanded();
+        think.innerHTML = `<summary>Thinking</summary><pre></pre>`;
+        think.querySelector('pre').textContent = metadata.thinking;
+        contentEl.insertBefore(think, contentEl.firstChild);
+    }
+    if (metadata.tool_trace && metadata.tool_trace.length) {
+        const trace = document.createElement('div');
+        trace.className = 'tool-trace';
+        metadata.tool_trace.forEach(item => {
+            const el = document.createElement('div');
+            const failed = item && item.result && item.result.ok === false;
+            el.className = failed ? 'tool-event tool-event-fail' : 'tool-event';
+            const args = Object.assign({}, item.arguments || {});
+            if (!args.path && item.result && item.result.path) args.path = item.result.path;
+            if (!args.command && item.result && item.result.command) args.command = item.result.command;
+            const label = (window.CodeChatHarness && CodeChatHarness.toolLabel)
+                ? CodeChatHarness.toolLabel(item.name, args)
+                : (item.name || 'Tool');
+            const error = failed && item.result && item.result.error ? `: ${item.result.error}` : '';
+            el.textContent = failed ? `${label} failed${error}` : `${label} finished`;
+            trace.appendChild(el);
+        });
+        const thinkingBlock = contentEl.querySelector('.thinking-block');
+        if (thinkingBlock && thinkingBlock.nextSibling) contentEl.insertBefore(trace, thinkingBlock.nextSibling);
+        else if (thinkingBlock) contentEl.appendChild(trace);
+        else contentEl.insertBefore(trace, contentEl.firstChild);
+    }
     if (metadata.attachments && metadata.attachments.length) {
         const attachWrap = document.createElement('div');
         attachWrap.className = 'message-attachments';
         metadata.attachments.forEach(item => {
             const chip = document.createElement('div');
             chip.className = 'attachment-chip';
-            if (item.kind === 'image' && item.url) {
-                chip.innerHTML = `<img src="${item.url}" alt="${item.name}" class="chat-image" data-media-src="${item.url}" data-media-kind="image" data-media-caption="${item.name}"><span>${item.name}</span>`;
+            if (item.kind === 'image' && item.url && !/^https?:\/\//i.test(item.url)) {
+                const img = document.createElement('img');
+                img.src = item.url;
+                img.alt = item.name || '';
+                img.className = 'chat-image';
+                img.dataset.mediaSrc = item.url;
+                img.dataset.mediaKind = 'image';
+                img.dataset.mediaCaption = item.name || '';
+                const label = document.createElement('span');
+                label.textContent = item.name || '';
+                chip.appendChild(img);
+                chip.appendChild(label);
             } else {
                 chip.textContent = item.name;
             }
@@ -869,15 +936,6 @@ function createMessageElement(message) {
         });
         contentEl.appendChild(attachWrap);
     }
-    if (metadata.thinking) {
-        const think = document.createElement('details');
-        think.className = 'thinking-block';
-        think.open = localStorage.getItem('showThinking') === 'true';
-        think.innerHTML = `<summary>Thinking</summary><pre></pre>`;
-        think.querySelector('pre').textContent = metadata.thinking;
-        contentEl.appendChild(think);
-    }
-
     const metaEl = document.createElement('div');
     metaEl.className = 'message-meta';
     const ts = document.createElement('span');
@@ -1033,6 +1091,7 @@ async function loadConversation(conversationId) {
         const data = await resp.json();
 
         currentConversationIdInput.value = conversationId;
+        if (window.CodeChatPrivacy) CodeChatPrivacy.applyConversation(data);
         const container = getConversationContainer();
         container.innerHTML = '';
 
@@ -1055,6 +1114,7 @@ async function loadConversation(conversationId) {
         if (window.CodeChatHarness) {
             CodeChatHarness.showPendingChanges(data.pending_changes || []);
             CodeChatHarness.showCheckpoints(data.checkpoints || []);
+            if (CodeChatHarness.showSessionPlan) CodeChatHarness.showSessionPlan(data.session || {});
             CodeChatHarness.refreshBudget();
             if (CodeChatHarness.onConversationShown) CodeChatHarness.onConversationShown(conversationId);
             const last = (data.messages || [])[data.messages.length - 1];
@@ -1076,6 +1136,7 @@ async function loadConversation(conversationId) {
                     }
                     CodeChatHarness.showPendingChanges(fresh.pending_changes || []);
                     CodeChatHarness.showCheckpoints(fresh.checkpoints || []);
+                    if (CodeChatHarness.showSessionPlan) CodeChatHarness.showSessionPlan(fresh.session || {});
                 }
             }
         }
@@ -1105,6 +1166,11 @@ async function handleFormSubmit(event) {
             if (currentWorkspacePath) {
                 body.append('workspace_path', currentWorkspacePath);
             }
+            if (window.CodeChatPrivacy) {
+                await CodeChatPrivacy.persistModeIfNeeded();
+                body.append('mode', CodeChatPrivacy.selectedMode());
+                CodeChatPrivacy.appendConnectedConfirm(body);
+            }
             const resp = await fetch('/new-conversation', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -1122,6 +1188,10 @@ async function handleFormSubmit(event) {
         }
 
         formData.set('conversation_id', currentConversationIdInput.value);
+        if (window.CodeChatPrivacy) {
+            await CodeChatPrivacy.persistModeIfNeeded();
+            CodeChatPrivacy.appendConnectedConfirm(formData);
+        }
 
         const resp = await fetch('/process', { method: 'POST', body: formData });
         if (!resp.ok) throw new Error('Failed to process request');
@@ -1185,22 +1255,45 @@ function createConversationListItem(data) {
     item.className = 'conversation-item';
     item.dataset.convId = data.conversation_id;
     item.dataset.workspace = data.workspace_path || '';
+    item.dataset.mode = data.mode === 'connected' ? 'connected' : 'private';
     const wsName = data.workspace_path ? data.workspace_path.split(/[/\\]/).filter(Boolean).pop() : '';
-    item.innerHTML = `
-        <div class="conversation-info">
-            <div class="conversation-name">
-                <span class="name-text">${data.name}</span>
-                <input type="text" class="name-edit" value="${data.name}" style="display: none;">
-            </div>
-            <small class="conversation-timestamp">${data.timestamp || ''}</small>
-            ${wsName ? `<small class="conversation-workspace"><i class="fas fa-folder"></i> ${wsName}</small>` : ''}
-            <small class="conversation-run-label">Running</small>
-        </div>
-        <div class="conversation-actions">
-            <button type="button" class="icon-btn small rename-btn" title="Rename" aria-label="Rename"><i class="fas fa-pencil"></i></button>
-            <button type="button" class="icon-btn small delete-btn" title="Delete" aria-label="Delete"><i class="fas fa-trash"></i></button>
-        </div>
-    `;
+    const info = document.createElement('div');
+    info.className = 'conversation-info';
+    const nameWrap = document.createElement('div');
+    nameWrap.className = 'conversation-name';
+    const nameText = document.createElement('span');
+    nameText.className = 'name-text';
+    nameText.textContent = data.name || '';
+    const nameEdit = document.createElement('input');
+    nameEdit.type = 'text';
+    nameEdit.className = 'name-edit';
+    nameEdit.value = data.name || '';
+    nameEdit.style.display = 'none';
+    nameWrap.appendChild(nameText);
+    nameWrap.appendChild(nameEdit);
+    const ts = document.createElement('small');
+    ts.className = 'conversation-timestamp';
+    ts.textContent = data.timestamp || data.formatted_time || '';
+    info.appendChild(nameWrap);
+    info.appendChild(ts);
+    if (wsName) {
+        const ws = document.createElement('small');
+        ws.className = 'conversation-workspace';
+        const icon = document.createElement('i');
+        icon.className = 'fas fa-folder';
+        ws.appendChild(icon);
+        ws.appendChild(document.createTextNode(' ' + wsName));
+        info.appendChild(ws);
+    }
+    const marker = document.createElement('small');
+    marker.className = 'conversation-mode-marker';
+    info.appendChild(marker);
+    const actions = document.createElement('div');
+    actions.className = 'conversation-actions';
+    actions.innerHTML = '<button type="button" class="icon-btn small rename-btn" title="Rename" aria-label="Rename"><i class="fas fa-pencil"></i></button><button type="button" class="icon-btn small delete-btn" title="Delete" aria-label="Delete"><i class="fas fa-trash"></i></button>';
+    item.appendChild(info);
+    item.appendChild(actions);
+    if (window.CodeChatPrivacy) CodeChatPrivacy.decorateConversationItem(item, item.dataset.mode);
     return item;
 }
 
@@ -1209,23 +1302,30 @@ function showWelcomeScreen() {
     if (window.CodeChatHarness) {
         CodeChatHarness.showPendingChanges([]);
         CodeChatHarness.showCheckpoints([]);
+        if (CodeChatHarness.showSessionPlan) CodeChatHarness.showSessionPlan([]);
         if (CodeChatHarness.onConversationShown) CodeChatHarness.onConversationShown('');
     }
-    container.innerHTML = `
-        <div class="welcome-screen">
-            <i class="fas fa-terminal welcome-icon"></i>
-            <h2>CodeChat Agent</h2>
-            <p>Select a workspace and start coding with your AI agent.</p>
-            <div class="welcome-actions">
-                <button onclick="document.getElementById('browse-workspace-btn').click()" class="primary-btn">
-                    <i class="fas fa-folder-open"></i> Select Workspace
-                </button>
-                <button onclick="document.getElementById('new-conversation-btn').click()" class="secondary-btn">
-                    <i class="fas fa-plus"></i> New Chat
-                </button>
-            </div>
-        </div>
-    `;
+    if (window.CodeChatPrivacy) CodeChatPrivacy.resetForWelcome();
+    container.replaceChildren();
+    const welcome = document.createElement('div');
+    welcome.className = 'welcome-screen';
+    welcome.innerHTML = '<i class="fas fa-terminal welcome-icon"></i><h2>CodeChat Agent</h2><p>Select a workspace and start coding with your AI agent.</p>';
+    const actions = document.createElement('div');
+    actions.className = 'welcome-actions';
+    const browseBtn = document.createElement('button');
+    browseBtn.type = 'button';
+    browseBtn.className = 'primary-btn';
+    browseBtn.innerHTML = '<i class="fas fa-folder-open"></i> Select Workspace';
+    browseBtn.addEventListener('click', () => browseWorkspaceBtn.click());
+    const newBtn = document.createElement('button');
+    newBtn.type = 'button';
+    newBtn.className = 'secondary-btn';
+    newBtn.innerHTML = '<i class="fas fa-plus"></i> New Chat';
+    newBtn.addEventListener('click', () => newConversationBtn.click());
+    actions.appendChild(browseBtn);
+    actions.appendChild(newBtn);
+    welcome.appendChild(actions);
+    container.appendChild(welcome);
 }
 
 // ─── Event Listeners ─────────────────────────────────────────────────────────
@@ -1234,13 +1334,20 @@ function initializeEventListeners() {
         try {
             const body = new URLSearchParams({ name: 'New Chat' });
             if (currentWorkspacePath) body.append('workspace_path', currentWorkspacePath);
+            if (window.CodeChatPrivacy) {
+                await CodeChatPrivacy.persistModeIfNeeded();
+                body.append('mode', CodeChatPrivacy.selectedMode());
+                CodeChatPrivacy.appendConnectedConfirm(body);
+            }
             const resp = await fetch('/new-conversation', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
                 body
             });
             const data = await resp.json();
+            if (!resp.ok) throw new Error(data.error || 'Failed to create conversation');
             currentConversationIdInput.value = data.conversation_id;
+            if (window.CodeChatPrivacy) CodeChatPrivacy.applyConversation({ mode: data.mode, messages: [] });
             getConversationContainer().innerHTML = '';
             codeForm.reset();
             fileNameSpan.textContent = 'Attach File';
@@ -1343,6 +1450,7 @@ function initializeApplication() {
     initializeConversationHandlers();
     initializeEventListeners();
     if (window.CodeChatHarness) CodeChatHarness.initialize();
+    if (window.CodeChatPrivacy) CodeChatPrivacy.initialize();
     showWelcomeScreen();
     hideSplashScreen();
 }

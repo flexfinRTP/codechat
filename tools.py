@@ -2,15 +2,22 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
+import threading
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from media import classify_media
 from patches import apply_search_replace, apply_unified_diff, make_unified_diff
+from paths import reject_network_path
+from registry import ToolSpec
+from security import is_protected_data_path
 from terminal import is_destructive, run_command
+
+READ_ONLY_BUILTINS = frozenset({"list_dir", "read_file", "search"})
 
 IGNORE_DIRS = {
     ".git", "__pycache__", "node_modules", ".venv", "venv", ".env",
@@ -35,7 +42,7 @@ TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "read_file",
-            "description": "Read a UTF-8 text file from the workspace, including pending proposed edits.",
+            "description": "Read a UTF-8 text file from the workspace, including pending proposed edits. Image and video files return a text note only; this model does not receive pixels.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -82,6 +89,21 @@ TOOL_SCHEMAS = [
     {
         "type": "function",
         "function": {
+            "name": "append_file",
+            "description": "Propose adding text to the end of a file. Use for large files: write_file the first part, then append_file the rest in chunks.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "content": {"type": "string"},
+                },
+                "required": ["path", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "apply_patch",
             "description": "Propose a patch using a unified diff or a unique search/replace.",
             "parameters": {
@@ -101,23 +123,36 @@ TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "update_plan",
-            "description": "Replace the working checklist for this task. Mark a step done only after its files and code are complete.",
+            "description": "Create or update the working task list for this chat. Keep one step in_progress. Mark a step done only after its files and code are complete. Set merge to false to replace the whole list.",
             "parameters": {
                 "type": "object",
                 "properties": {
+                    "merge": {"type": "boolean", "description": "Merge into the current list. Defaults to true."},
                     "tasks": {
                         "type": "array",
                         "items": {
                             "type": "object",
                             "properties": {
+                                "id": {"type": "string"},
                                 "title": {"type": "string"},
-                                "status": {"type": "string", "enum": ["pending", "done"]},
+                                "status": {"type": "string", "enum": ["pending", "in_progress", "done", "cancelled"]},
+                            },
+                            "required": ["title", "status"],
+                        },
+                    },
+                    "todos": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": {"type": "string"},
+                                "title": {"type": "string"},
+                                "status": {"type": "string", "enum": ["pending", "in_progress", "done", "cancelled"]},
                             },
                             "required": ["title", "status"],
                         },
                     }
                 },
-                "required": ["tasks"],
             },
         },
     },
@@ -138,14 +173,38 @@ TOOL_SCHEMAS = [
 ]
 
 
+def tool_schemas(vision_enabled: bool = False, video_enabled: bool = False) -> List[Dict[str, Any]]:
+    schemas = copy.deepcopy(TOOL_SCHEMAS)
+    if vision_enabled and video_enabled:
+        detail = "read_file also views image and video files: the tool result is text, then the pixels are sent as tool output."
+    elif vision_enabled:
+        detail = "read_file also views image files: the tool result is text, then the pixels are sent as tool output. Video files stay a text note."
+    elif video_enabled:
+        detail = "read_file also views video files: the tool result is text, then the frames are sent as tool output. Image files stay a text note."
+    else:
+        detail = "read_file on an image or video returns a text note only; this model does not receive pixels."
+    for schema in schemas:
+        function = schema.get("function") or {}
+        if function.get("name") == "read_file":
+            function["description"] = (
+                "Read a UTF-8 text file from the workspace, including pending proposed edits. " + detail
+            )
+    return schemas
+
+
 def resolve_in_workspace(path: str, workspace: str) -> Path:
     if not workspace:
         raise ValueError("A workspace is required")
     raw = (path or ".").strip() or "."
+    reject_network_path(raw)
+    reject_network_path(workspace)
     candidate = Path(raw)
     if not candidate.is_absolute():
         candidate = Path(workspace) / raw
     resolved = candidate.resolve()
+    reject_network_path(str(resolved))
+    if is_protected_data_path(resolved):
+        raise PermissionError("Refusing to access CodeChat data files")
     root = Path(workspace).resolve()
     try:
         resolved.relative_to(root)
@@ -162,12 +221,38 @@ class ToolRuntime:
         stage_change: Callable[[str, str, str], Dict],
         command_timeout_sec: int,
         approve_command: Callable[[str], bool],
+        cancel: Optional[threading.Event] = None,
+        *,
+        private: bool = False,
+        extra_network_patterns: Optional[List[str]] = None,
+        on_privacy_warning: Optional[Callable[[str], None]] = None,
+        registry=None,
+        policy=None,
+        plan_mode: bool = False,
+        conversation_id: Optional[int] = None,
+        record_private_path: Optional[Callable[[str], None]] = None,
+        vision_enabled: bool = False,
+        video_enabled: bool = False,
     ):
         self.workspace = workspace
         self.overlay = overlay
         self.stage_change = stage_change
         self.command_timeout_sec = command_timeout_sec
         self.approve_command = approve_command
+        self.cancel = cancel
+        self.live_output = {"stdout": "", "stderr": ""}
+        self.private = bool(private)
+        self.extra_network_patterns = list(extra_network_patterns or [])
+        self.on_privacy_warning = on_privacy_warning
+        self.privacy_warning_sent = False
+        self.registry = registry
+        self.policy = policy
+        self.plan_mode = bool(plan_mode)
+        self.conversation_id = conversation_id
+        self.record_private_path = record_private_path
+        self.vision_enabled = bool(vision_enabled)
+        self.video_enabled = bool(video_enabled)
+        self.touched_paths: List[str] = []
 
     def current_text(self, path: Path) -> str:
         key = str(path)
@@ -178,13 +263,45 @@ class ToolRuntime:
         return ""
 
     def execute(self, name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        if self.registry is not None and self.policy is not None:
+            try:
+                spec = self.registry.get(name, self.policy, plan_mode=self.plan_mode)
+            except Exception as exc:
+                return {"ok": False, "error": str(exc), "refused": True}
+            try:
+                result = spec.handler(arguments or {})
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+            self._note_paths(name, arguments or {}, result)
+            return result if isinstance(result, dict) else {"ok": True, "result": result}
+        return self.execute_builtin(name, arguments)
+
+    def execute_builtin(self, name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
         handler = getattr(self, f"tool_{name}", None)
         if not handler:
             return {"ok": False, "error": f"Unknown tool: {name}"}
         try:
-            return handler(arguments or {})
+            result = handler(arguments or {})
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
+        self._note_paths(name, arguments or {}, result)
+        return result
+
+    def _note_paths(self, name: str, arguments: Dict[str, Any], result: Any) -> None:
+        path = None
+        if isinstance(result, dict):
+            path = result.get("path")
+        if not path:
+            path = arguments.get("path")
+        if path:
+            text = str(path)
+            if text not in self.touched_paths:
+                self.touched_paths.append(text)
+            if self.private and self.record_private_path:
+                try:
+                    self.record_private_path(text)
+                except Exception:
+                    pass
 
     def tool_list_dir(self, args: Dict[str, Any]) -> Dict[str, Any]:
         target = resolve_in_workspace(args.get("path") or ".", self.workspace)
@@ -192,7 +309,7 @@ class ToolRuntime:
             return {"ok": False, "error": "Directory not found"}
         items = []
         for entry in sorted(target.iterdir(), key=lambda item: (not item.is_dir(), item.name.lower())):
-            if entry.name in IGNORE_DIRS:
+            if entry.name in IGNORE_DIRS or entry.name.lower().endswith(("-shm", "-wal", "-journal")):
                 continue
             items.append({
                 "name": entry.name,
@@ -211,11 +328,19 @@ class ToolRuntime:
             return {"ok": False, "error": "File not found"}
         media_kind = classify_media(str(target))
         if media_kind in ("image", "video", "audio", "pdf") and str(target) not in self.overlay:
+            if media_kind == "image" and self.vision_enabled:
+                content = "image file. Pixels are sent as tool output after this result."
+            elif media_kind == "video" and self.video_enabled:
+                content = "video file. Frames are sent as tool output after this result."
+            elif media_kind in ("image", "video"):
+                content = f"{media_kind} file. The loaded model does not receive {media_kind} pixels; use the file path."
+            else:
+                content = f"{media_kind} file. Use the file path."
             return {
                 "ok": True,
                 "path": str(target),
                 "media_kind": media_kind,
-                "content": f"{media_kind} file. The image or video bytes are sent to the model on the next turn when the server reports that input.",
+                "content": content,
             }
         text = self.current_text(target)
         lines = text.splitlines()
@@ -252,9 +377,13 @@ class ToolRuntime:
         for file_path in files:
             if len(matches) >= max_results:
                 break
+            if self.cancel is not None and self.cancel.is_set():
+                return {"ok": False, "error": "Search stopped", "matches": matches}
             if not file_path.is_file():
                 continue
             if any(part in IGNORE_DIRS for part in file_path.parts):
+                continue
+            if file_path.name.lower().endswith(("-shm", "-wal", "-journal")):
                 continue
             if classify_media(str(file_path)):
                 continue
@@ -283,6 +412,19 @@ class ToolRuntime:
         self.overlay[str(target)] = proposed
         return {"ok": True, "pending": True, "change": change}
 
+    def tool_append_file(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        path = args.get("path")
+        if not path:
+            return {"ok": False, "error": "path is required"}
+        if args.get("content") is None:
+            return {"ok": False, "error": "content is required"}
+        target = resolve_in_workspace(path, self.workspace)
+        original = self.current_text(target)
+        proposed = original + args["content"]
+        change = self.stage_change(str(target), original, proposed)
+        self.overlay[str(target)] = proposed
+        return {"ok": True, "pending": True, "total_lines": len(proposed.splitlines()), "change": change}
+
     def tool_apply_patch(self, args: Dict[str, Any]) -> Dict[str, Any]:
         path = args.get("path")
         if not path:
@@ -310,8 +452,28 @@ class ToolRuntime:
             approved = self.approve_command(command)
             if not approved:
                 return {"ok": False, "error": "Command rejected by user", "command": command}
-        result = run_command(command, self.workspace, self.command_timeout_sec)
-        result["ok"] = result["exit_code"] == 0
+        def show(stdout: str, stderr: str) -> None:
+            self.live_output = {"stdout": stdout[-4000:], "stderr": stderr[-4000:]}
+
+        self.live_output = {"stdout": "", "stderr": ""}
+        def warn(message: str) -> None:
+            if self.privacy_warning_sent:
+                return
+            self.privacy_warning_sent = True
+            if self.on_privacy_warning:
+                self.on_privacy_warning(message)
+
+        result = run_command(
+            command,
+            self.workspace,
+            self.command_timeout_sec,
+            self.cancel,
+            show,
+            private=self.private,
+            extra_network_patterns=self.extra_network_patterns,
+            on_privacy_warning=warn if self.private else None,
+        )
+        result["ok"] = result.get("exit_code") == 0 and not result.get("refused")
         return result
 
 
@@ -339,7 +501,10 @@ def strip_tool_markup(text: str) -> str:
     return cleaned.strip()
 
 
-def parse_text_tool_calls(text: str) -> List[Dict[str, Any]]:
+def parse_text_tool_calls(text: str, allowed_names: Optional[Any] = None) -> List[Dict[str, Any]]:
+    allowed = None
+    if allowed_names is not None:
+        allowed = {str(name) for name in allowed_names}
     calls = []
     for match in TOOL_CALL_BLOCK.finditer(text or ""):
         payload = match.group(1).strip()
@@ -357,4 +522,67 @@ def parse_text_tool_calls(text: str) -> List[Dict[str, Any]]:
             "name": match.group(1),
             "arguments": parse_tool_arguments(match.group(2).strip()),
         })
-    return calls
+    if allowed is None:
+        return calls
+    kept = []
+    for call in calls:
+        if call["name"] in allowed:
+            kept.append(call)
+        else:
+            kept.append({
+                **call,
+                "refused": True,
+                "error": f"Tool {call['name']!r} is not available in this run",
+            })
+    return kept
+
+
+def builtin_tool_specs(runtime: ToolRuntime, vision_enabled: bool = False, video_enabled: bool = False) -> List[ToolSpec]:
+    specs = []
+    for schema in tool_schemas(vision_enabled, video_enabled):
+        function = schema.get("function") or {}
+        name = function.get("name")
+        if not name:
+            continue
+        specs.append(
+            ToolSpec(
+                name=name,
+                description=function.get("description") or name,
+                parameters=function.get("parameters") or {"type": "object", "properties": {}},
+                handler=lambda arguments, tool_name=name: runtime.execute_builtin(tool_name, arguments or {}),
+                source="builtin",
+                read_only=name in READ_ONLY_BUILTINS,
+                network=False,
+            )
+        )
+    return specs
+
+
+def schema_token_count(schemas: List[Dict[str, Any]]) -> int:
+    from tokens import estimate_tokens
+
+    return estimate_tokens(json.dumps(schemas or [], ensure_ascii=False))
+
+
+def apply_schema_budget(
+    schemas: List[Dict[str, Any]],
+    budget_tokens: int,
+) -> tuple[List[Dict[str, Any]], List[str]]:
+    """Keep schemas within budget. Excess MCP tools are deferred first."""
+    kept = list(schemas or [])
+    deferred: List[str] = []
+    if budget_tokens <= 0:
+        return kept, deferred
+    while kept and schema_token_count(kept) > budget_tokens:
+        drop_at = None
+        for index in range(len(kept) - 1, -1, -1):
+            name = ((kept[index].get("function") or {}).get("name") or "")
+            if str(name).startswith("mcp__"):
+                drop_at = index
+                break
+        if drop_at is None:
+            break
+        dropped = kept.pop(drop_at)
+        deferred.append(((dropped.get("function") or {}).get("name") or "mcp"))
+    deferred.reverse()
+    return kept, deferred

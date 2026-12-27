@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from context_budget import fit_context
+from session_memory import merge_todos, summarize_history
 from patches import apply_search_replace, apply_unified_diff, make_unified_diff
 from thinking import split_thinking
 from harness_db import HarnessDatabase
@@ -32,9 +33,22 @@ def main() -> int:
 
     visible, thinking = split_thinking("<think>inspect files</think>\nDone")
     failed += not check("thinking-split", visible == "Done" and thinking == "inspect files")
+    visible, thinking = split_thinking("inspect files</think>\nDone")
+    failed += not check("thinking-split-close-only", visible == "Done" and thinking == "inspect files")
 
     fitted = fit_context("sys", [{"role": "user", "content": "x" * 4000}], {"role": "user", "content": "now"}, 1024, 128, "http://127.0.0.1:9/v1")
     failed += not check("budget-keeps-latest", fitted["messages"][-1]["content"] == "now")
+    summary = summarize_history([
+        {"role": "user", "content": "Add logout to auth.py"},
+        {"role": "assistant", "content": "Logout still needs a cookie clear."},
+    ], goal="Add logout")
+    failed += not check("history-summary-keeps-goal", "logout" in summary.lower() and "auth.py" in summary)
+    todos = merge_todos(
+        [{"id": "1", "title": "Add logout", "status": "in_progress"}],
+        [{"id": "1", "title": "Add logout", "status": "done"}],
+        merge=True,
+    )
+    failed += not check("todo-merge-marks-done", todos[0]["status"] == "done")
 
     calls = parse_text_tool_calls('<tool_call>{"name":"search","arguments":{"query":"TODO"}}</tool_call>')
     failed += not check("text-tool-parse", calls and calls[0]["name"] == "search")
@@ -62,6 +76,7 @@ def main() -> int:
     agent_py = (ROOT / "agent.py").read_text(encoding="utf-8")
     failed += not check("status-not-model-round", "Model round" not in agent_py)
     failed += not check("run-hud-stats", 'id="processing-elapsed"' in index_html and "renderRunHud" in harness_js)
+    failed += not check("session-plan-ui", 'id="session-plan"' in index_html and "renderSessionPlan" in harness_js)
 
     script_js = (ROOT / "static" / "script.js").read_text(encoding="utf-8")
     failed += not check("enter-sends-chat", "codeForm.requestSubmit()" in script_js and "e.shiftKey || e.altKey" in script_js)

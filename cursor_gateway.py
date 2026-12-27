@@ -20,7 +20,7 @@ from runtime_control import (
     read_server_context,
     read_server_model,
 )
-from tokens import count_tokens, estimate_tokens, message_text
+from tokens import count_tokens, estimate_tokens, media_tokens, message_text
 from tools import parse_text_tool_calls, parse_tool_arguments, strip_tool_markup
 
 from paths import resolve_llm_root
@@ -32,6 +32,20 @@ UPSTREAM = os.getenv("CURSOR_GATEWAY_UPSTREAM", "http://127.0.0.1:8080")
 HOST = "127.0.0.1"
 PORT = int(os.getenv("CURSOR_GATEWAY_PORT", "8081"))
 LOCAL_ALIASES = set(MODELS)
+
+
+def require_loopback_upstream(url: str = UPSTREAM) -> str:
+    from netguard import is_loopback_url
+    from urllib.parse import urlparse
+
+    raw = (url or "").strip()
+    parsed = urlparse(raw if "://" in raw else f"http://{raw}")
+    check = f"{parsed.scheme}://{parsed.netloc}"
+    if not is_loopback_url(check):
+        raise RuntimeError(
+            f"CURSOR_GATEWAY_UPSTREAM must be a loopback URL; refused {url!r}"
+        )
+    return raw.rstrip("/")
 
 app = Flask(__name__)
 
@@ -123,25 +137,81 @@ def message_blob(message: Dict[str, Any]) -> str:
     return "\n".join(part for part in parts if part)
 
 
+def media_parts(message: Dict[str, Any]) -> List[dict]:
+    content = message.get("content")
+    if not isinstance(content, list):
+        return []
+    return [
+        part for part in content
+        if isinstance(part, dict) and part.get("type") in ("image_url", "video_url", "input_video")
+    ]
+
+
+def drop_message_media(message: Dict[str, Any], note: str) -> Dict[str, Any]:
+    updated = dict(message)
+    content = message.get("content")
+    if isinstance(content, list):
+        text = "\n".join(
+            part.get("text") or ""
+            for part in content
+            if isinstance(part, dict) and part.get("type") == "text"
+        ).strip()
+        updated["content"] = (text + "\n" + note).strip()
+    else:
+        updated["content"] = ((str(content or "") + "\n" + note).strip())
+    return updated
+
+
+def evict_oldest_media(messages: List[Dict[str, Any]], protected: Optional[set] = None) -> bool:
+    protected = protected or set()
+    for index, message in enumerate(messages):
+        if index in protected:
+            continue
+        if media_parts(message):
+            messages[index] = drop_message_media(
+                message,
+                "[Media omitted from the live window to fit the context budget. Re-read the file if you still need it.]",
+            )
+            return True
+    return False
+
+
 def estimate_request_tokens(body: Dict[str, Any]) -> int:
     total = 0
     for message in body.get("messages") or []:
         if isinstance(message, dict):
-            total += estimate_tokens(message_blob(message)) + 4
+            total += estimate_tokens(message_blob(message)) + media_tokens(message) + 4
     if body.get("tools"):
         total += estimate_tokens(json.dumps(body.get("tools"), ensure_ascii=False))
     return total
 
 
+def _text_only_messages(messages: List[Any]) -> List[Any]:
+    cleaned = []
+    for message in messages:
+        if not isinstance(message, dict):
+            cleaned.append(message)
+            continue
+        item = dict(message)
+        if isinstance(item.get("content"), list):
+            item["content"] = message_text(item)
+        cleaned.append(item)
+    return cleaned
+
+
 def server_request_tokens(body: Dict[str, Any]) -> int:
     blob = json.dumps(
-        {"messages": body.get("messages") or [], "tools": body.get("tools") or []},
+        {"messages": _text_only_messages(body.get("messages") or []), "tools": body.get("tools") or []},
         ensure_ascii=False,
     )
     count, source = count_tokens(blob, UPSTREAM + "/v1", timeout=20.0)
+    media = 0
+    for message in body.get("messages") or []:
+        if isinstance(message, dict):
+            media += media_tokens(message)
     if source == "server":
-        return count
-    return max(count, estimate_request_tokens(body))
+        return count + media
+    return max(count + media, estimate_request_tokens(body))
 
 
 def truncate_text(text: str, keep_tokens: int, keep_tail: bool = False) -> str:
@@ -159,9 +229,9 @@ def truncate_text(text: str, keep_tokens: int, keep_tail: bool = False) -> str:
 
 def set_message_text(message: Dict[str, Any], text: str) -> Dict[str, Any]:
     updated = dict(message)
-    content = updated.get("content", "")
-    if isinstance(content, list):
-        updated["content"] = [{"type": "text", "text": text}]
+    kept = media_parts(message)
+    if kept:
+        updated["content"] = [{"type": "text", "text": text}] + kept
     else:
         updated["content"] = text
     return updated
@@ -261,6 +331,14 @@ def fit_chat_request(body: Dict[str, Any], context_window: int, aggressive: bool
         messages = trimmed
 
     latest_user = latest_user_index(messages)
+    protected_media = {latest_user} if latest_user is not None else set()
+    if messages:
+        protected_media.add(len(messages) - 1)
+    while over_budget() and evict_oldest_media(messages, protected_media):
+        pass
+    while over_budget() and evict_oldest_media(messages):
+        pass
+
     if over_budget():
         for index, message in enumerate(messages):
             if message.get("role") == "tool":
@@ -560,7 +638,7 @@ def upstream_headers() -> Dict[str, str]:
 
 
 def proxy_upstream(path: str, payload: Optional[bytes] = None, convert_stream_tools: bool = False) -> Response:
-    url = UPSTREAM.rstrip("/") + path
+    url = require_loopback_upstream(UPSTREAM) + path
     method = request.method
     stream = False
     body_obj: Dict[str, Any] = {}
@@ -570,14 +648,18 @@ def proxy_upstream(path: str, payload: Optional[bytes] = None, convert_stream_to
             stream = bool(body_obj.get("stream"))
         except (UnicodeDecodeError, json.JSONDecodeError, AttributeError):
             stream = False
-    upstream = requests.request(
+    from policy import ChatPolicy, MODE_PRIVATE
+    from netguard import request as guarded_request
+
+    upstream = guarded_request(
         method,
         url,
+        ChatPolicy(mode=MODE_PRIVATE),
         params=request.args,
         data=payload if payload is not None else request.get_data(),
         headers=upstream_headers(),
-        stream=True,
         timeout=600,
+        stream=True,
     )
     excluded = {"content-encoding", "content-length", "transfer-encoding", "connection"}
     headers = [(k, v) for k, v in upstream.headers.items() if k.lower() not in excluded]
@@ -698,6 +780,7 @@ def proxy(subpath: str):
 
 
 def main() -> None:
+    require_loopback_upstream(UPSTREAM)
     print(f"Cursor gateway listening on http://{HOST}:{PORT}/v1")
     app.run(host=HOST, port=PORT, threaded=True)
 

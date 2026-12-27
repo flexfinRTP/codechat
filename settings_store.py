@@ -8,9 +8,10 @@ from copy import deepcopy
 from typing import Any, Dict
 
 from database import ConversationDatabase
+from runtime_control import local_base_url
 
 DEFAULTS = {
-    "base_url": os.getenv("LLM_BASE_URL") or os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:8080/v1"),
+    "base_url": os.getenv("LLM_BASE_URL") or os.getenv("OLLAMA_BASE_URL") or local_base_url(),
     "model": os.getenv("LLM_MODEL") or os.getenv("OLLAMA_MODEL", "ornith-uncensored"),
     "api_key": os.getenv("LLM_API_KEY", "local"),
     "max_tokens": int(os.getenv("LLM_MAX_TOKENS", "8192")),
@@ -19,7 +20,9 @@ DEFAULTS = {
     "max_tool_rounds": int(os.getenv("LLM_MAX_TOOL_ROUNDS", "40")),
     "command_timeout_sec": int(os.getenv("COMMAND_TIMEOUT_SEC", "60")),
     "vision_mode": os.getenv("LLM_VISION_MODE", "auto"),
-    "show_thinking": os.getenv("SHOW_THINKING", "0") in ("1", "true", "True"),
+    "show_thinking": os.getenv("SHOW_THINKING", "1") in ("1", "true", "True"),
+    "searxng_url": os.getenv("SEARXNG_URL", ""),
+    "max_tool_schema_tokens": int(os.getenv("MAX_TOOL_SCHEMA_TOKENS", "2048")),
 }
 
 SETTING_KEYS = tuple(DEFAULTS.keys())
@@ -75,13 +78,17 @@ class SettingsStore:
         settings["max_tool_rounds"] = max(1, min(settings["max_tool_rounds"], 80))
         settings["command_timeout_sec"] = max(5, min(settings["command_timeout_sec"], 600))
         settings["temperature"] = min(2.0, max(0.0, settings["temperature"]))
+        settings["searxng_url"] = str(settings.get("searxng_url") or "").strip()
+        settings["max_tool_schema_tokens"] = max(256, min(int(settings.get("max_tool_schema_tokens") or 2048), 8192))
         return settings
 
     def save(self, updates: Dict[str, Any]) -> Dict[str, Any]:
         current = self.load()
         with self.db.get_connection() as conn:
             for key, value in updates.items():
-                if key not in DEFAULTS or value is None or value == "":
+                if key not in DEFAULTS or value is None:
+                    continue
+                if value == "" and key != "searxng_url":
                     continue
                 coerced = _coerce(key, value)
                 current[key] = coerced

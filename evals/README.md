@@ -4,7 +4,7 @@ Deterministic checks. These evals do not call the local model.
 
 Media output evals score whether assistant-style Markdown becomes inline image, video, audio, PDF, HTML, Mermaid, document, and code output.
 
-Harness evals score patches, thinking split, context budget, text tool calls, pending writes, and restaged diffs.
+Harness evals score patches, thinking split, context budget, history summaries, todo merges, text tool calls, pending writes, and restaged diffs.
 
 ```powershell
 node evals\media_output_eval.js

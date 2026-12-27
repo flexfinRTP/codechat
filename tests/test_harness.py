@@ -4,6 +4,13 @@ from pathlib import Path
 
 from attachments import build_user_content, hydrate_attachment
 from context_budget import compact_run_messages, fit_context
+from session_memory import (
+    format_session_memory,
+    merge_todos,
+    should_resume_plan,
+    summarize_history,
+    update_session_after_run,
+)
 from harness_db import HarnessDatabase
 from patches import apply_hunks, apply_search_replace, apply_unified_diff, hunks_from_texts, make_unified_diff
 from settings_store import SettingsStore
@@ -54,6 +61,11 @@ class ThinkingAndBudgetTests(unittest.TestCase):
         self.assertEqual(visible, "Hello")
         self.assertEqual(thinking, "plan")
 
+    def test_split_thinking_closing_tag_without_open(self):
+        visible, thinking = split_thinking("inspect files</think>\nDone")
+        self.assertEqual(visible, "Done")
+        self.assertEqual(thinking, "inspect files")
+
     def test_budget_drops_old_history(self):
         history = [{"role": "user", "content": "old " * 200}, {"role": "assistant", "content": "reply " * 200}]
         fitted = fit_context(
@@ -95,6 +107,29 @@ class ThinkingAndBudgetTests(unittest.TestCase):
         self.assertTrue(packed["fits"])
         self.assertTrue(any(message.get("content") == "build the app" for message in packed["messages"]))
         self.assertIn("CACHED RUN MEMORY", packed["messages"][0]["content"])
+
+    def test_fit_context_summarizes_dropped_history(self):
+        history = [
+            {"role": "user", "content": "Build a login page with sessions. " + ("detail " * 80)},
+            {"role": "assistant", "content": "I will add auth.py and keep cookie sessions. " + ("reply " * 80)},
+            {"role": "user", "content": "Also add logout. " + ("more " * 80)},
+            {"role": "assistant", "content": "Logout is next after the cookie helper. " + ("text " * 80)},
+        ]
+        fitted = fit_context(
+            "system",
+            history,
+            {"role": "user", "content": "continue the login work"},
+            context_window=256,
+            max_tokens=64,
+            base_url="http://127.0.0.1:9/v1",
+            prior_summary="",
+            goal="Build a login page",
+        )
+        self.assertTrue(fitted["dropped_messages"] >= 1)
+        system = fitted["messages"][0]["content"]
+        self.assertTrue(fitted.get("summarized") or "Earlier conversation summary" in system or "SESSION MEMORY" in system)
+        self.assertIn("login", system.lower())
+        self.assertEqual(fitted["messages"][-1]["content"], "continue the login work")
 
 
 class _Delta:
@@ -207,6 +242,94 @@ class AgentContinueTests(unittest.TestCase):
         self.assertIn("continue", text.lower())
         self.assertIn("build the app", text)
         self.assertTrue(should_keep_going("stop", "partial code", plan, [{"name": "search"}, {"name": "read_file"}, {"name": "search"}], False))
+
+    def test_reasoning_content_streams_as_thinking(self):
+        chunk = _Chunk("Hello", "stop")
+        chunk.choices[0].delta.reasoning_content = "look at the file"
+
+        def fake_stream(client, settings, messages, use_tools):
+            return [chunk]
+
+        run = create_run()
+        try:
+            import agent as agent_mod
+            original = agent_mod.stream_completion
+            agent_mod.stream_completion = fake_stream
+            events = list(run_agent(
+                client=None,
+                settings={
+                    "model": "test",
+                    "max_tokens": 32,
+                    "temperature": 0,
+                    "context_window": 4096,
+                    "base_url": "http://127.0.0.1:9/v1",
+                    "max_tool_rounds": 2,
+                    "vision_mode": "off",
+                },
+                system_prompt="sys",
+                history=[],
+                user_message={"role": "user", "content": "say hello"},
+                runtime=None,
+                run=run,
+                stage_change=lambda *args: {},
+                read_original=lambda path: "",
+            ))
+        finally:
+            agent_mod.stream_completion = original
+            finish_run(run.run_id)
+        thinking_events = [event for event in events if event.get("type") == "thinking"]
+        done = [event for event in events if event.get("type") == "done"][-1]
+        self.assertTrue(thinking_events)
+        self.assertIn("look at the file", "".join(event.get("text") or "" for event in thinking_events))
+        self.assertIn("look at the file", done["thinking"])
+        self.assertIn("Hello", done["response"])
+
+
+class SessionMemoryTests(unittest.TestCase):
+    def test_merge_todos_keeps_open_steps(self):
+        current = merge_todos([], [
+            {"id": "1", "title": "Inspect auth", "status": "done"},
+            {"id": "2", "title": "Add logout", "status": "in_progress"},
+        ], merge=False)
+        updated = merge_todos(current, [{"id": "2", "title": "Add logout", "status": "done"}], merge=True)
+        self.assertEqual(updated[0]["status"], "done")
+        self.assertEqual(updated[1]["status"], "done")
+        resumed = merge_todos(updated, [{"title": "Write tests", "status": "pending"}], merge=True)
+        self.assertEqual(len(resumed), 3)
+        self.assertEqual(resumed[2]["title"], "Write tests")
+
+    def test_summary_and_session_survive_long_chat(self):
+        history = [
+            {"role": "user", "content": "Create billing.py"},
+            {"role": "assistant", "content": "Created billing.py with invoice totals.", "metadata": {"tool_trace": [{"name": "write_file", "arguments": {"path": "billing.py"}, "result": {"ok": True, "path": "billing.py"}}]}},
+        ]
+        summary = summarize_history(history, goal="Create billing")
+        self.assertIn("billing.py", summary)
+        self.assertIn("Create billing.py", summary)
+        session = update_session_after_run(
+            {},
+            "Create billing.py",
+            "Created billing.py with invoice totals.",
+            [{"id": "1", "title": "Write billing.py", "status": "in_progress"}],
+            [{"name": "write_file", "arguments": {"path": "billing.py"}, "result": {"ok": True, "path": "billing.py"}}],
+            cutoff=True,
+            history=history,
+        )
+        self.assertTrue(session["cutoff"])
+        self.assertIn("billing.py", session["files"])
+        self.assertTrue(should_resume_plan("continue", session, True))
+        memory = format_session_memory(session)
+        self.assertIn("Write billing.py", memory)
+        self.assertIn("SESSION MEMORY", "SESSION MEMORY:\n" + memory)
+
+    def test_conversation_metadata_round_trip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = ConversationDatabase(str(Path(tmp) / "session.db"))
+            conv_id = db.create_conversation("Long chat")
+            saved = db.update_conversation_metadata(conv_id, {"session": {"goal": "Keep going", "plan": [{"id": "1", "title": "Finish API", "status": "pending"}]}})
+            loaded = db.get_conversation_metadata(conv_id)
+            self.assertEqual(loaded["session"]["goal"], "Keep going")
+            self.assertEqual(saved["session"]["plan"][0]["title"], "Finish API")
 
 
 class ToolAndTerminalTests(unittest.TestCase):

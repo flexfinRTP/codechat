@@ -17,7 +17,8 @@ from runtime_control import (
 class PathTests(unittest.TestCase):
     def test_source_roots_point_at_the_repo(self):
         self.assertTrue((resource_root() / "templates" / "index.html").is_file())
-        self.assertEqual(data_root(), resource_root())
+        self.assertTrue((resource_root() / "app.py").is_file())
+        self.assertTrue(data_root().is_dir())
 
     def test_llm_root_finds_an_existing_folder(self):
         root = resolve_llm_root()
@@ -61,6 +62,8 @@ class RuntimeControlTests(unittest.TestCase):
         args = launch_args(16384, "ornith-uncensored")
         self.assertIn("ornith-uncensored", args)
         self.assertIn("--reasoning", args)
+        self.assertIn("--offline", args)
+        self.assertEqual(args[args.index("--host") + 1], "127.0.0.1")
         self.assertNotIn("--n-cpu-moe", args)
         if any(str(item).endswith("mmproj-Ornith-1.5-9B-BF16.gguf") for item in args):
             self.assertIn("--mmproj", args)
@@ -71,6 +74,8 @@ class RuntimeControlTests(unittest.TestCase):
         args = launch_args(16384, "unbound-v2")
         self.assertIn("--n-cpu-moe", args)
         self.assertIn("unbound-v2", args)
+        self.assertIn("--reasoning", args)
+        self.assertIn("--reasoning-format", args)
 
     def test_sync_cline_registers_both_local_models(self):
         import json
@@ -103,8 +108,9 @@ class RuntimeControlTests(unittest.TestCase):
     def test_process_rejects_chat_during_reload(self):
         from unittest.mock import patch
         from app import app
+        from security import flask_test_client
 
-        client = app.test_client()
+        client = flask_test_client(app)
         with patch("app.is_reloading", return_value=True):
             response = client.post("/process", data={"prompt": "hello"})
         self.assertEqual(response.status_code, 503)
