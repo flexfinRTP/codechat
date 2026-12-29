@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=CodeChat
+Comment=Local coding helper with a native program window
+Exec=start-codechat.sh
+Icon=codechat-icon
+Terminal=false
+Categories=Development;Utility;
+StartupNotify=true

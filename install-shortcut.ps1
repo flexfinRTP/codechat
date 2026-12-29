@@ -13,7 +13,7 @@ $shortcut.TargetPath = $target
 $shortcut.Arguments = if ($target -eq $pythonw) { "`"$(Join-Path $root 'launcher.py')`"" } else { "" }
 $shortcut.WorkingDirectory = $root
 $shortcut.WindowStyle = 7
-$shortcut.Description = "Start local CodeChat and llama-server"
+$shortcut.Description = "Start CodeChat in its program window"
 $icon = Join-Path $root "static\codechat.ico"
 if (Test-Path $icon) {
     $shortcut.IconLocation = "$icon,0"

@@ -10,6 +10,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from paths import isolate_test_data
+
+isolate_test_data()
+
 from context_budget import fit_context
 from session_memory import merge_todos, summarize_history
 from patches import apply_search_replace, apply_unified_diff, make_unified_diff

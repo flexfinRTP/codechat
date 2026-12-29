@@ -9,7 +9,7 @@ from pathlib import Path
 from openai import OpenAI, APIConnectionError
 import json
 from dotenv import load_dotenv
-from paths import data_root, resource_root
+from paths import browse_roots, data_root, normalize_user_path, resource_root
 from database import ConversationDatabase
 from media import (
     MEDIA_EXTENSIONS,
@@ -22,6 +22,8 @@ from settings_store import SettingsStore
 from harness_db import HarnessDatabase
 from attachments import (
     save_upload,
+    save_local_file,
+    load_saved_upload,
     build_user_content,
     public_attachment,
     hydrate_attachment,
@@ -32,9 +34,22 @@ from attachments import (
     UPLOAD_DIR,
     ensure_upload_dir,
 )
+from picker import native_picker_available, pick_files, pick_folder
+from source_roots import (
+    configured_source_roots,
+    parse_source_roots,
+    picker_start_folder,
+    require_source_path,
+)
+from workspace_recents import (
+    clear_last as clear_last_workspace,
+    remember as remember_workspace,
+    remove as remove_workspace_recent,
+    snapshot as workspace_recents_snapshot,
+)
 from patches import apply_hunks, hunks_from_texts
 from harness_guard import clip_block, last_work_digest, newest_within
-from tools import ToolRuntime, apply_schema_budget, builtin_tool_specs
+from tools import ToolRuntime, apply_schema_budget, builtin_tool_specs, tool_schemas
 from watcher import WorkspaceWatcher
 from tokens import count_tokens, media_tokens, message_text, server_root, using_token_policy
 from agent import (
@@ -397,6 +412,23 @@ def is_sqlite_sidecar(name: str) -> bool:
     return lowered.endswith(SQLITE_SIDECAR_SUFFIXES)
 
 
+_runtime_ready = False
+
+
+def prepare_runtime() -> None:
+    """Migrate the database, watch the workspace, and warm the local model."""
+    global _runtime_ready
+    if _runtime_ready:
+        return
+    workspace_watcher.start()
+    conversation_db._migrate_database()
+    debug = os.getenv("CODECHAT_DEBUG", "0") in ("1", "true", "True")
+    if os.environ.get("WERKZEUG_RUN_MAIN") == "true" or not debug:
+        warmup_thread = threading.Thread(target=warmup_model, daemon=True)
+        warmup_thread.start()
+    _runtime_ready = True
+
+
 def warmup_model():
     try:
         settings = current_settings()
@@ -417,6 +449,123 @@ def warmup_model():
         print(f"{Fore.GREEN}Model '{settings['model']}' warmed up in {elapsed}s — ready for fast responses{Style.RESET_ALL}")
     except Exception as e:
         print(f"{Fore.RED}Model warmup failed: {e}{Style.RESET_ALL}")
+
+
+_warmup_cancel = threading.Event()
+_warmup_generation = 0
+_warmup_lock = threading.Lock()
+
+
+def cancel_workspace_prompt_warmup() -> None:
+    """Stop an in-flight workspace prefill so a real chat can use the model."""
+    _warmup_cancel.set()
+
+
+def start_workspace_prompt_warmup(workspace_path: str, conversation_id: Optional[str] = None) -> None:
+    """Prefill the next chat's system prompt and tools without blocking the request."""
+    global _warmup_generation
+    if (os.getenv("CODECHAT_TESTING") or "").strip().lower() in {"1", "true", "yes", "on"}:
+        return
+    if not workspace_path:
+        return
+    with _warmup_lock:
+        _warmup_generation += 1
+        generation = _warmup_generation
+        _warmup_cancel.set()
+        _warmup_cancel.clear()
+    thread = threading.Thread(
+        target=_warmup_workspace_prompt,
+        args=(workspace_path, conversation_id, generation),
+        daemon=True,
+    )
+    thread.start()
+
+
+def _warmup_cancelled(generation: int) -> bool:
+    return _warmup_cancel.is_set() or generation != _warmup_generation or bool(list_active_runs())
+
+
+def _warmup_workspace_prompt(
+    workspace_path: str,
+    conversation_id: Optional[str] = None,
+    generation: int = 0,
+) -> None:
+    stream = None
+    try:
+        if _warmup_cancelled(generation):
+            print("Workspace prompt warmup skipped; a chat is generating")
+            return
+        settings = current_settings()
+        conv_id = None
+        if conversation_id:
+            try:
+                conv_id = parse_conversation_id(conversation_id)
+            except (TypeError, ValueError):
+                conv_id = None
+        if conv_id:
+            settings = run_settings_for(conv_id, settings)
+            context = prepare_conversation_context(conv_id, include_file_tree=True)
+            system_prompt = context["system"]
+            workspace_path = context.get("workspace_path") or workspace_path
+        else:
+            if chat_policy(None).is_private:
+                settings = dict(settings)
+                settings["base_url"] = local_base_url()
+                settings["api_key"] = "local"
+            vision_enabled = detect_vision(settings)
+            video_enabled = detect_video(settings)
+            system_prompt = build_agent_system_prompt(
+                workspace_path, vision_enabled=vision_enabled, video_enabled=video_enabled
+            )
+        if _warmup_cancelled(generation):
+            print("Workspace prompt warmup skipped; a chat is generating")
+            return
+        warm = dict(settings)
+        warm["base_url"] = settings.get("base_url") or local_base_url()
+        warm["_policy"] = settings.get("_policy") or policy_for({"mode": MODE_PRIVATE}, install_profile())
+        client = current_client(warm)
+        schemas = tool_schemas(detect_vision(warm), detect_video(warm))
+        try:
+            runtime = ToolRuntime(
+                workspace_path, {}, lambda *args: {},
+                int(warm.get("command_timeout_sec") or 30), lambda command: True,
+            )
+            dummy_run = type("WarmRun", (), {"cancel": threading.Event()})()
+            _, schemas, _, notice = assemble_run_tools(
+                runtime, warm["_policy"], warm, workspace_path, False, client, dummy_run,
+                Permissions(workspace=workspace_path),
+            )
+            if notice:
+                system_prompt = system_prompt + "\n\n" + notice
+        except Exception:
+            pass
+        stream = client.chat.completions.create(
+            model=warm["model"] if not warm["_policy"].is_private else read_runtime().get("model_id") or warm["model"],
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": "."},
+            ],
+            tools=schemas,
+            tool_choice="auto",
+            max_tokens=1,
+            temperature=0,
+            stream=True,
+        )
+        for _chunk in stream:
+            if _warmup_cancelled(generation):
+                print("Workspace prompt warmup cancelled; a chat started")
+                return
+        print(f"Workspace prompt cache warmed for {workspace_path}")
+    except Exception as exc:
+        if not _warmup_cancel.is_set():
+            print(f"Workspace prompt warmup failed: {exc}")
+    finally:
+        close = getattr(stream, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                pass
 
 
 def strip_thinking_tokens(text: Optional[str]) -> str:
@@ -544,6 +693,34 @@ def get_directory_tree(root_path: str, max_depth: int = 3, current_depth: int = 
     return "\n".join(tree_lines)
 
 
+_SMALL_TALK = re.compile(
+    r"^(?:(?:ok|okay|so|well|hey)[,.]?\s+)*"
+    r"(?:hi+|hello|hey+|howdy|yo|sup|thanks|thank you|thx|ty|"
+    r"good (?:morning|afternoon|evening|night)|"
+    r"how are you|how's it going|what's up|whats up|"
+    r"bye|goodbye|see you|cheers)"
+    r"[\s!.?]*$",
+    re.IGNORECASE,
+)
+
+
+def is_small_talk(text: str) -> bool:
+    cleaned = re.sub(r"\s+", " ", (text or "").strip())
+    if not cleaned or len(cleaned) > 80:
+        return False
+    return bool(_SMALL_TALK.match(cleaned))
+
+
+def first_turn_small_talk(messages: Optional[List[Dict[str, Any]]]) -> bool:
+    rows = messages or []
+    if any(item.get("role") == "assistant" for item in rows):
+        return False
+    users = [item for item in rows if item.get("role") == "user"]
+    if len(users) != 1:
+        return False
+    return is_small_talk(message_text(users[0]))
+
+
 def build_agent_system_prompt(
     workspace_path: str = None,
     contexts: list = None,
@@ -552,6 +729,7 @@ def build_agent_system_prompt(
     video_enabled: bool = False,
     extra_blocks: Optional[List[str]] = None,
     plan_mode: bool = False,
+    include_file_tree: bool = True,
 ) -> str:
     """Build the system prompt with workspace awareness for the coding agent."""
     if vision_enabled and video_enabled:
@@ -563,7 +741,8 @@ def build_agent_system_prompt(
     else:
         read_help = "read_file views text files. Image and video files return a text note only; this model does not receive pixels"
     prompt = f"""You are CodeChat, an AI coding agent with tools for the user's workspace.
-Use tools to inspect the workspace before answering. Do not guess file contents.
+Answer greetings, thanks, and other non-coding chat directly.
+Use tools before claiming file contents or making edits. Do not guess file contents.
 
 TOOLS:
 - list_dir, search: inspect the workspace
@@ -606,9 +785,10 @@ RULES:
     # Each block gets a share of the window so a long chat cannot crowd out the conversation.
     window = int(current_settings().get("context_window") or 16384)
     if workspace_path and os.path.isdir(workspace_path):
-        tree = get_directory_tree(workspace_path, max_depth=3)
         prompt += f"\n\nWORKSPACE: {workspace_path}\n"
-        prompt += f"FILE STRUCTURE:\n{clip_block(tree, window // 3, 'use list_dir for the rest')}\n"
+        if include_file_tree:
+            tree = get_directory_tree(workspace_path, max_depth=3)
+            prompt += f"FILE STRUCTURE:\n{clip_block(tree, window // 3, 'use list_dir for the rest')}\n"
 
     if contexts:
         prompt += "\n\nLOADED CONTEXT FILES:\n"
@@ -660,7 +840,12 @@ def _conversation_session(conversation_id: int, messages: Optional[List[Dict[str
     return session
 
 
-def prepare_conversation_context(conversation_id: int, plan_mode: bool = False, extra_blocks: Optional[List[str]] = None) -> Dict[str, Any]:
+def prepare_conversation_context(
+    conversation_id: int,
+    plan_mode: bool = False,
+    extra_blocks: Optional[List[str]] = None,
+    include_file_tree: Optional[bool] = None,
+) -> Dict[str, Any]:
     messages = conversation_db.get_conversation_messages(conversation_id)
     contexts = conversation_db.get_project_contexts(conversation_id)
     code_artifacts = conversation_db.get_code_artifacts(conversation_id)
@@ -682,6 +867,7 @@ def prepare_conversation_context(conversation_id: int, plan_mode: bool = False, 
     system_context = build_agent_system_prompt(
         workspace_path, contexts, code_artifacts, vision_enabled, video_enabled,
         extra_blocks=blocks, plan_mode=plan_mode,
+        include_file_tree=(not first_turn_small_talk(messages)) if include_file_tree is None else include_file_tree,
     )
     history = [
         {
@@ -819,6 +1005,10 @@ def new_conversation():
         return refused
 
     if workspace_path:
+        try:
+            require_source_path(workspace_path, configured_source_roots(settings_store.load()))
+        except PermissionError as exc:
+            return jsonify({"error": str(exc)}), 403
         resolved_workspace = register_workspace(workspace_path)
         if not resolved_workspace:
             return jsonify({"error": "Directory not found"}), 404
@@ -958,33 +1148,17 @@ def load_conversation(conversation_id):
 def list_drives():
     """List available drives (Windows) or root dirs."""
     drives = []
-    if os.name == 'nt':
-        for letter in string.ascii_uppercase:
-            drive = f"{letter}:\\"
-            from paths import is_network_path
-
-            if is_network_path(drive):
-                continue
-            if os.path.exists(drive):
-                try:
-                    total, used, free = 0, 0, 0
-                    import shutil
-                    usage = shutil.disk_usage(drive)
-                    total = usage.total
-                    free = usage.free
-                    drives.append({
-                        "path": drive,
-                        "label": f"{letter}:",
-                        "total_gb": round(total / (1024**3), 1),
-                        "free_gb": round(free / (1024**3), 1)
-                    })
-                except Exception:
-                    drives.append({"path": drive, "label": f"{letter}:"})
-    else:
-        drives.append({"path": "/", "label": "/"})
-        home = str(Path.home())
-        drives.append({"path": home, "label": f"~ ({home})"})
-    return jsonify({"drives": drives})
+    for root in browse_roots():
+        item = {"path": root["path"], "label": root["label"]}
+        try:
+            import shutil
+            usage = shutil.disk_usage(root["path"])
+            item["total_gb"] = round(usage.total / (1024**3), 1)
+            item["free_gb"] = round(usage.free / (1024**3), 1)
+        except Exception:
+            pass
+        drives.append(item)
+    return jsonify({"drives": drives, "native_picker": native_picker_available()})
 
 
 @app.route("/browse")
@@ -997,11 +1171,20 @@ def browse_directory():
     try:
         from paths import reject_network_path
 
+        dir_path = normalize_user_path(dir_path)
         reject_network_path(dir_path)
-        dir_path = str(Path(dir_path).resolve())
-        reject_network_path(dir_path)
+        resolved = Path(dir_path).resolve()
+        reject_network_path(str(resolved))
+        if resolved.is_file():
+            resolved = resolved.parent
+        dir_path = str(resolved)
         if not os.path.isdir(dir_path):
-            return jsonify({"error": "Directory not found"}), 404
+            return jsonify({"error": "Directory not found", "path": dir_path}), 404
+        try:
+            require_source_path(dir_path, configured_source_roots(settings_store.load()))
+        except PermissionError as exc:
+            if not path_is_in_registered_workspace(Path(dir_path)):
+                return jsonify({"error": str(exc)}), 403
 
         inside_workspace = path_is_in_registered_workspace(Path(dir_path))
         items = []
@@ -1143,9 +1326,11 @@ def set_workspace():
     workspace_path = request.form.get("workspace_path", "")
 
     try:
+        if workspace_path:
+            require_source_path(workspace_path, configured_source_roots(settings_store.load()))
         resolved = register_workspace(workspace_path) if workspace_path else None
         if workspace_path and not resolved:
-            return jsonify({"error": "Directory not found"}), 404
+            return jsonify({"error": "Directory not found", "path": workspace_path}), 404
 
         if conversation_id:
             success = conversation_db.set_workspace(conversation_id, resolved)
@@ -1153,12 +1338,117 @@ def set_workspace():
                 return jsonify({"error": "Conversation not found"}), 404
         if resolved:
             workspace_watcher.set_workspace(resolved)
+            remember_workspace(resolved, _stored_workspace_paths())
+            start_workspace_prompt_warmup(resolved, conversation_id)
+        elif not workspace_path:
+            clear_last_workspace(_stored_workspace_paths())
         return jsonify({
             "message": "Workspace set successfully",
             "workspace_path": resolved
         })
+    except PermissionError as e:
+        return jsonify({"error": str(e)}), 403
     except Exception as e:
         return jsonify({"error": str(e)}), 500
+
+
+def _current_source_roots() -> list[str]:
+    return configured_source_roots(settings_store.load())
+
+
+@app.route("/pick-folder", methods=["POST"])
+def pick_folder_route():
+    """Open the operating system's folder picker."""
+    data = _payload()
+    purpose = str(data.get("purpose") or request.form.get("purpose") or "workspace").strip().lower()
+    roots = _current_source_roots()
+    if purpose != "source_root" and not roots and "unittest" not in __import__("sys").modules:
+        return jsonify({"error": "Set a source folder in Settings before choosing a workspace"}), 400
+    if not native_picker_available():
+        return jsonify({"error": "The system folder picker is not available"}), 503
+    initial = picker_start_folder(
+        data.get("initial") or request.form.get("initial"),
+        roots if purpose != "source_root" else None,
+    )
+    try:
+        chosen = pick_folder(
+            "Select source folder" if purpose == "source_root" else "Select Workspace Folder",
+            initial=initial,
+        )
+    except Exception as exc:
+        return jsonify({"error": str(exc)}), 500
+    if chosen is None:
+        return jsonify({"error": "The system folder picker is not available"}), 503
+    if not chosen:
+        return jsonify({"cancelled": True})
+    try:
+        if purpose != "source_root":
+            require_source_path(chosen, roots)
+        resolved = register_workspace(chosen) if purpose != "source_root" else str(Path(chosen).resolve())
+    except PermissionError as exc:
+        return jsonify({"error": str(exc)}), 403
+    if not resolved or not Path(resolved).is_dir():
+        return jsonify({"error": "Directory not found", "path": chosen}), 404
+    return jsonify({"path": resolved, "workspace_path": resolved})
+
+
+@app.route("/workspace-recents", methods=["GET", "POST"])
+def workspace_recents_route():
+    """Persist sidebar recents on the server so pywebview restarts keep them."""
+    conversation_paths = _stored_workspace_paths()
+    if request.method == "GET":
+        return jsonify(workspace_recents_snapshot(conversation_paths))
+    data = _payload()
+    action = str(data.get("action") or "remember").strip().lower()
+    path = str(data.get("path") or data.get("workspace_path") or "").strip()
+    try:
+        if action == "remove":
+            return jsonify(remove_workspace_recent(path, conversation_paths))
+        if action == "clear":
+            return jsonify(clear_last_workspace(conversation_paths))
+        if not path:
+            return jsonify({"error": "Path is required"}), 400
+        require_source_path(path, _current_source_roots())
+        return jsonify(remember_workspace(path, conversation_paths))
+    except FileNotFoundError:
+        return jsonify({"error": "Directory not found", "path": path}), 404
+    except PermissionError as exc:
+        return jsonify({"error": str(exc)}), 403
+    except Exception as exc:
+        return jsonify({"error": str(exc)}), 500
+
+
+@app.route("/pick-files", methods=["POST"])
+def pick_files_route():
+    """Open the operating system's file picker and stage the chosen files."""
+    roots = _current_source_roots()
+    if not roots and "unittest" not in __import__("sys").modules:
+        return jsonify({"error": "Set a source folder in Settings before attaching files"}), 400
+    if not native_picker_available():
+        return jsonify({"error": "The system file picker is not available"}), 503
+    data = _payload()
+    initial = picker_start_folder(
+        data.get("initial") or request.form.get("initial") or request.args.get("workspace"),
+        roots,
+    )
+    try:
+        chosen = pick_files(initial=initial)
+    except Exception as exc:
+        return jsonify({"error": str(exc)}), 500
+    if chosen is None:
+        return jsonify({"error": "The system file picker is not available"}), 503
+    if not chosen:
+        return jsonify({"cancelled": True, "files": []})
+    saved = []
+    try:
+        for path in chosen:
+            require_source_path(path, roots)
+            saved.append(public_attachment(save_local_file(path)))
+    except PermissionError as exc:
+        return jsonify({"error": str(exc)}), 403
+    except Exception as exc:
+        return jsonify({"error": str(exc)}), 400
+    return jsonify({"files": saved})
 
 
 def _serve_workspace_media(allowed_kinds=None):
@@ -1439,10 +1729,14 @@ def process():
     prompt = data.get("prompt") or request.form.get("prompt") or ""
     uploads = request.files.getlist("file") or []
     uploads = [item for item in uploads if item and item.filename]
+    staged_ids = request.form.getlist("attachment_id") or data.get("attachment_id") or []
+    if isinstance(staged_ids, str):
+        staged_ids = [staged_ids]
+    staged_ids = [str(item).strip() for item in staged_ids if str(item).strip()]
     plan_mode = _truthy(data.get("plan_mode") or request.form.get("plan_mode"))
     confirm_workspace = _truthy(data.get("confirm_workspace") or request.form.get("confirm_workspace"))
 
-    if not prompt and not uploads:
+    if not prompt and not uploads and not staged_ids:
         return jsonify({"error": "Please provide a prompt or attach a file."}), 400
 
     if is_reloading():
@@ -1476,6 +1770,8 @@ def process():
         for upload in uploads:
             record = save_upload(upload)
             saved_attachments.append(record)
+        for upload_id in staged_ids:
+            saved_attachments.append(load_saved_upload(upload_id))
             if record["kind"] == "text":
                 compressed = compress_file_content(record["name"], record["text"])
                 conversation_db.add_project_context(
@@ -1575,6 +1871,7 @@ def process():
         return ""
 
     try:
+        cancel_workspace_prompt_warmup()
         run = create_run(conversation_id)
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 409
@@ -1873,6 +2170,12 @@ def settings_route():
             save_data["model"] = local_model
         except ValueError:
             local_model = None
+    if "source_roots" in save_data:
+        raw_roots = save_data.get("source_roots")
+        parsed = parse_source_roots(raw_roots)
+        if str(raw_roots or "").strip() and not parsed:
+            return jsonify({"error": "Each source folder must be an existing directory"}), 400
+        save_data["source_roots"] = "\n".join(parsed)
     before = settings_store.load()
     saved = settings_store.save(save_data)
     post_policy = policy_for({"mode": MODE_PRIVATE}, profile)
@@ -2483,35 +2786,35 @@ def internal_error(error):
 if __name__ == "__main__":
     boot = current_settings()
     debug = os.getenv('CODECHAT_DEBUG', '0') in ('1', 'true', 'True')
+    server_only = os.getenv('CODECHAT_SERVER_ONLY', '0') in ('1', 'true', 'True')
     app.debug = debug
     print(f"{Fore.CYAN}Starting CodeChat Agent Server{Style.RESET_ALL}")
     print(f"Environment: {'Development' if app.debug else 'Production'}")
     print(f"LLM Backend: llama-server @ {boot['base_url']}")
     print(f"Model: {boot['model']}")
     print(f"Database: {conversation_db.db_path}")
-    workspace_watcher.start()
 
-    try:
-        conversation_db._migrate_database()
-        print(f"{Fore.GREEN}Database initialized successfully{Style.RESET_ALL}")
-    except Exception as e:
-        print(f"{Fore.RED}Database initialization failed: {str(e)}{Style.RESET_ALL}")
-        raise
+    if debug or server_only:
+        try:
+            prepare_runtime()
+            print(f"{Fore.GREEN}Database initialized successfully{Style.RESET_ALL}")
+        except Exception as e:
+            print(f"{Fore.RED}Database initialization failed: {str(e)}{Style.RESET_ALL}")
+            raise
 
-    if os.environ.get('WERKZEUG_RUN_MAIN') == 'true' or not app.debug:
-        warmup_thread = threading.Thread(target=warmup_model, daemon=True)
-        warmup_thread.start()
+        try:
+            host = require_loopback_bind(os.getenv('CODECHAT_HOST', '127.0.0.1'))
+        except ValueError as exc:
+            print(f"{Fore.RED}{exc}{Style.RESET_ALL}")
+            raise SystemExit(1)
 
-    try:
-        host = require_loopback_bind(os.getenv('CODECHAT_HOST', '127.0.0.1'))
-    except ValueError as exc:
-        print(f"{Fore.RED}{exc}{Style.RESET_ALL}")
-        raise SystemExit(1)
-
-    app.run(
-        debug=debug,
-        host=host,
-        port=int(os.getenv('PORT', 5000)),
-        use_reloader=debug,
-        threaded=True,
-    )
+        app.run(
+            debug=debug,
+            host=host,
+            port=int(os.getenv('PORT', 5000)),
+            use_reloader=debug,
+            threaded=True,
+        )
+    else:
+        desktop = Path(__file__).resolve().with_name("codechat_app.py")
+        os.execv(sys.executable, [sys.executable, str(desktop), *sys.argv[1:]])

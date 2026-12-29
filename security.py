@@ -11,7 +11,7 @@ from urllib.parse import urlparse
 
 from flask import Response, jsonify, request
 
-from paths import data_root, is_network_path, reject_network_path
+from paths import data_root, is_network_path, normalize_user_path, reject_network_path
 
 TOKEN_HEADER = "X-CodeChat-Token"
 UNSAFE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
@@ -151,14 +151,19 @@ def _port_from_host_header(host_header: str) -> int:
 def _normalize_workspace(path: str) -> Optional[str]:
     if not path:
         return None
-    if is_network_path(path):
+    text = normalize_user_path(path)
+    if not text:
+        return None
+    if is_network_path(text):
         return None
     try:
-        resolved = Path(path).resolve()
+        resolved = Path(text).resolve()
     except (OSError, RuntimeError):
         return None
     if is_network_path(str(resolved)):
         return None
+    if resolved.is_file():
+        resolved = resolved.parent
     if not resolved.is_dir():
         return None
     return str(resolved)

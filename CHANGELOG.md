@@ -1,5 +1,13 @@
 # Changelog
 
+## [2026-12-28] - Native program window on every start
+
+### Changed
+- **Desktop window**: Windows, macOS, and Linux start in a native program window. Source launchers no longer open the system browser
+- **Local URL**: The window still loads Flask on `127.0.0.1` so chat, files, review, and tools stay the same
+- **Second start**: A second launch brings the existing CodeChat window forward
+- **Browser fallback**: The system browser opens only when `CODECHAT_ALLOW_BROWSER=1` and the native window cannot start
+
 ## [2026-12-27] - Private install default
 
 ### Changed

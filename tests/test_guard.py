@@ -12,8 +12,10 @@ from context_budget import compact_run_messages
 from harness_guard import (
     HEARTBEAT,
     TRUNCATED_CALL_ERROR,
+    TRUNCATED_PLAN_ERROR,
     StreamStalled,
     clip_block,
+    coerce_tool_arguments,
     encode_tool_result,
     newest_within,
     stitch,
@@ -83,6 +85,27 @@ class GuardTests(unittest.TestCase):
         events = run(lambda: calls.pop(0) if calls else [chunk("done", "stop")])
         result = [e for e in events if e["type"] == "tool_result"][0]["result"]
         self.assertEqual(result["error"], TRUNCATED_CALL_ERROR)
+
+    def test_tool_arguments_repair_common_json_mistakes(self):
+        self.assertEqual(
+            coerce_tool_arguments('{"tasks":[{"title":"Scan","status":"in_progress"},]}', "update_plan")["tasks"][0]["title"],
+            "Scan",
+        )
+        self.assertEqual(
+            coerce_tool_arguments('"{\\"merge\\": true, \\"tasks\\": [{\\"title\\": \\"Scan\\", \\"status\\": \\"pending\\"}]}"', "update_plan")["tasks"][0]["title"],
+            "Scan",
+        )
+        repaired = coerce_tool_arguments('{"tasks":[{"title":"Scan chip","status":"in_progress"}', "update_plan")
+        self.assertEqual(repaired["tasks"][0]["title"], "Scan chip")
+        self.assertEqual(coerce_tool_arguments('{"path": "a.py", "content": "x', "write_file"), {})
+
+    def test_broken_update_plan_uses_plan_error_and_stops_retrying(self):
+        calls = [[chunk(tool=tool_delta("update_plan", "<<<"), finish="tool_calls")]]
+        events = run(lambda: calls.pop(0) if calls else [chunk(tool=tool_delta("update_plan", "<<<"), finish="tool_calls")], rounds=8)
+        results = [e for e in events if e["type"] == "tool_result"]
+        self.assertGreaterEqual(len(results), 1)
+        self.assertEqual(results[0]["result"]["error"], TRUNCATED_PLAN_ERROR)
+        self.assertLessEqual(len(results), 2)
 
     def test_repeated_call_stops_the_loop(self):
         events = run(lambda: [chunk(tool=tool_delta("list_dir", '{"path": "."}'), finish="tool_calls")], rounds=20)

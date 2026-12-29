@@ -49,6 +49,7 @@ SOURCE_SKIP_NAMES = {
     "permissions.json",
     "models.json",
     "webview-private",
+    "codechat-window.lock",
     "build.err",
 }
 SOURCE_SKIP_SUFFIXES = {".pyc", ".pyo", ".db", ".log", ".gguf"}
@@ -349,6 +350,12 @@ def install_requirements(
     if not req.is_file():
         raise InstallError(f"requirements.txt not found: {req}")
     runner(pip_install_command(python, req, offline=offline, wheelhouse=wheelhouse), root)
+    linux_req = root / "requirements-linux.txt"
+    if sys.platform.startswith("linux") and linux_req.is_file():
+        runner(
+            pip_install_command(python, linux_req, offline=offline, wheelhouse=wheelhouse),
+            root,
+        )
     connected = root / "requirements-connected.txt"
     if not local_only:
         if not connected.is_file():

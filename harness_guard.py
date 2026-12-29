@@ -13,6 +13,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 FIRST_TOKEN_TIMEOUT = float(os.getenv("LLM_FIRST_TOKEN_TIMEOUT", "300"))
 STREAM_IDLE_TIMEOUT = float(os.getenv("LLM_STREAM_IDLE_TIMEOUT", "180"))
 HEARTBEAT_SECONDS = 5.0
+PREFILL_HEARTBEAT_SECONDS = 1.0
 LOOP_WARN = 3
 LOOP_STOP = 5
 
@@ -21,6 +22,10 @@ HEARTBEAT = object()
 TRUNCATED_CALL_ERROR = (
     "Tool arguments were cut off or were not valid JSON, so nothing ran. Send the whole call again. "
     "For a large file, write_file only the first 150 lines, then add the rest with append_file in chunks."
+)
+TRUNCATED_PLAN_ERROR = (
+    "update_plan arguments were cut off or were not valid JSON, so the task list was not changed. "
+    "Send a short update_plan call with a few brief step titles. Do not paste the whole user request into one title."
 )
 RESUME_MID_OUTPUT = (
     "The output limit cut you off. Resume at the exact next character. No apology, no recap, "
@@ -38,10 +43,12 @@ def watch_stream(
     first_timeout: Optional[float] = None,
     idle_timeout: Optional[float] = None,
     heartbeat: float = HEARTBEAT_SECONDS,
+    prefill_heartbeat: Optional[float] = None,
 ) -> Iterator[Any]:
     """Yield stream chunks, plus HEARTBEAT while quiet. Stops on cancel; raises on stall."""
     first_timeout = FIRST_TOKEN_TIMEOUT if first_timeout is None else first_timeout
     idle_timeout = STREAM_IDLE_TIMEOUT if idle_timeout is None else idle_timeout
+    first_beat = heartbeat if prefill_heartbeat is None else prefill_heartbeat
     inbox: "queue.Queue[Tuple[str, Any]]" = queue.Queue(maxsize=256)
     closed = threading.Event()
     holder: Dict[str, Any] = {}
@@ -68,15 +75,17 @@ def watch_stream(
     threading.Thread(target=pump, daemon=True).start()
     last = beat = time.monotonic()
     limit = first_timeout
+    got_token = False
     try:
         while not cancel.is_set():
+            interval = heartbeat if got_token else first_beat
             try:
-                kind, value = inbox.get(timeout=min(0.25, heartbeat))
+                kind, value = inbox.get(timeout=min(0.25, interval))
             except queue.Empty:
                 now = time.monotonic()
                 if now - last > limit:
                     raise StreamStalled(f"The model sent nothing for {int(limit)} seconds")
-                if now - beat >= heartbeat:
+                if now - beat >= interval:
                     beat = now
                     yield HEARTBEAT
                 continue
@@ -86,6 +95,7 @@ def watch_stream(
                 raise value
             last = beat = time.monotonic()
             limit = idle_timeout
+            got_token = True
             yield value
     finally:
         closed.set()
@@ -97,13 +107,109 @@ def watch_stream(
                 pass
 
 
-def arguments_are_broken(raw: Any) -> bool:
-    if isinstance(raw, dict) or not raw:
-        return False
+def _strip_json_fences(text: str) -> str:
+    cleaned = (text or "").strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    return cleaned.strip()
+
+
+def _load_json_value(text: str) -> Any:
     try:
-        return not isinstance(json.loads(raw), dict)
+        return json.loads(text)
     except (TypeError, ValueError):
-        return True
+        pass
+    trimmed = re.sub(r",\s*([}\]])", r"\1", text)
+    if trimmed != text:
+        try:
+            return json.loads(trimmed)
+        except (TypeError, ValueError):
+            pass
+    return None
+
+
+def _extract_json_object(text: str) -> Optional[str]:
+    start = text.find("{")
+    end = text.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    return text[start:end + 1]
+
+
+def _close_truncated_json(text: str) -> Optional[str]:
+    raw = (text or "").strip()
+    if not raw.startswith("{"):
+        extracted = _extract_json_object(raw)
+        raw = extracted or raw
+    if not raw.startswith("{"):
+        return None
+    stack: List[str] = []
+    in_string = False
+    escape = False
+    for char in raw:
+        if in_string:
+            if escape:
+                escape = False
+            elif char == "\\":
+                escape = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+        elif char in "{[":
+            stack.append("}" if char == "{" else "]")
+        elif char in "}]" and stack and stack[-1] == char:
+            stack.pop()
+    if in_string:
+        raw += '"'
+    raw = re.sub(r",\s*$", "", raw)
+    while stack:
+        raw += stack.pop()
+    return raw
+
+
+def coerce_tool_arguments_ex(raw: Any, tool_name: str = "") -> tuple[Dict[str, Any], bool]:
+    """Parse tool arguments, repairing common local-model JSON mistakes."""
+    if isinstance(raw, dict):
+        return raw, True
+    if not raw:
+        return {}, True
+    text = _strip_json_fences(raw if isinstance(raw, str) else str(raw))
+    parsed = _load_json_value(text)
+    if isinstance(parsed, str):
+        parsed = _load_json_value(_strip_json_fences(parsed))
+    if isinstance(parsed, dict):
+        return parsed, True
+    extracted = _extract_json_object(text)
+    if extracted:
+        parsed = _load_json_value(extracted)
+        if isinstance(parsed, dict):
+            return parsed, True
+    if tool_name == "update_plan":
+        closed = _close_truncated_json(text)
+        if closed:
+            parsed = _load_json_value(closed)
+            if isinstance(parsed, dict) and (parsed.get("tasks") or parsed.get("todos") or parsed.get("plan")):
+                return parsed, True
+    return {}, False
+
+
+def coerce_tool_arguments(raw: Any, tool_name: str = "") -> Dict[str, Any]:
+    parsed, _ok = coerce_tool_arguments_ex(raw, tool_name)
+    return parsed
+
+
+def arguments_are_broken(raw: Any, tool_name: str = "") -> bool:
+    _parsed, ok = coerce_tool_arguments_ex(raw, tool_name)
+    return not ok
+
+
+def truncated_call_error(tool_name: str = "") -> str:
+    if tool_name == "update_plan":
+        return TRUNCATED_PLAN_ERROR
+    return TRUNCATED_CALL_ERROR
 
 
 class LoopDetector:

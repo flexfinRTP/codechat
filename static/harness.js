@@ -1,6 +1,7 @@
 (function () {
     const runs = new Map();
     let lastSessionPlan = [];
+    let lastUserText = '';
     let watchRevision = 0;
     let watchTimer = null;
     let runtimeBusy = false;
@@ -15,7 +16,14 @@
         outChars: 0,
         tool: '',
         thinkingLive: '',
-        thinkingOpen: true
+        thinkingOpen: true,
+        prefill: false,
+        liveDetail: false,
+        promptTokens: 0,
+        promptProcessed: 0,
+        promptCached: 0,
+        promptTps: null,
+        outputStarted: false
     };
     const RUN_LINES = {
         generate: ['Working the prompt', 'Checking context', 'Drafting the reply'],
@@ -93,7 +101,7 @@
             renderPlan(hudRun.plan || [], true);
         } else {
             renderPlan([], false);
-            renderSessionPlan(lastSessionPlan, true);
+            renderSessionPlan(lastSessionPlan, true, { restored: true });
             if (!anyRuns()) stopRunHud();
         }
         document.querySelectorAll('.conversation-item').forEach(item => {
@@ -125,43 +133,114 @@
     function renderRunHud() {
         const elapsed = runHud.startedAt ? (Date.now() - runHud.startedAt) / 1000 : 0;
         const outTokens = Math.max(0, Math.round(runHud.outChars / 4));
-        const speed = elapsed > 0.4 ? (outTokens / elapsed) : 0;
+        const prefillActive = isPrefillHud(runHud);
+        const promptTps = Number(runHud.promptTps);
+        const speed = prefillActive && Number.isFinite(promptTps)
+            ? promptTps
+            : (elapsed > 0.4 ? (outTokens / elapsed) : 0);
         const used = $('budget-tokens') ? $('budget-tokens').textContent : '0';
         const windowSize = $('budget-window') ? $('budget-window').textContent : '0';
-        if ($('processing-phase')) $('processing-phase').textContent = runHud.phase;
-        if ($('processing-status')) $('processing-status').textContent = runHud.detail;
+        if ($('processing-phase')) {
+            $('processing-phase').textContent = runHud.phase;
+            $('processing-phase').title = runHud.phase || '';
+        }
+        if ($('processing-status')) {
+            $('processing-status').textContent = runHud.detail;
+            $('processing-status').title = runHud.detail || '';
+        }
         if ($('processing-elapsed')) $('processing-elapsed').textContent = `${elapsed.toFixed(1)}s`;
         if ($('processing-step')) $('processing-step').textContent = `${runHud.round}/${runHud.maxRounds}`;
         if ($('processing-out')) $('processing-out').textContent = String(outTokens);
         if ($('processing-speed')) $('processing-speed').textContent = `${speed.toFixed(1)} t/s`;
         if ($('processing-context')) $('processing-context').textContent = `${used}/${windowSize}`;
+        const overlay = $('processing-overlay');
+        if (overlay) overlay.classList.toggle('prefill-active', prefillActive);
         if ($('processing-meter-fill')) {
-            const pct = Math.max(8, Math.min(100, (runHud.round / Math.max(1, runHud.maxRounds)) * 100));
+            const total = Number(runHud.promptTokens) || 0;
+            const processed = Number(runHud.promptProcessed) || 0;
+            const pct = prefillActive && total > 0
+                ? Math.max(0, Math.min(100, (processed / total) * 100))
+                : Math.max(8, Math.min(100, (runHud.round / Math.max(1, runHud.maxRounds)) * 100));
             $('processing-meter-fill').style.width = `${pct}%`;
         }
         const toolEl = $('processing-tool');
         if (toolEl) {
             toolEl.hidden = !runHud.tool;
             toolEl.textContent = runHud.tool;
+            toolEl.title = runHud.tool || '';
         }
         const thinkingEl = $('processing-thinking');
         if (thinkingEl) {
             thinkingEl.hidden = !runHud.thinkingLive;
             thinkingEl.textContent = runHud.thinkingLive || '';
+            thinkingEl.title = runHud.thinkingLive || '';
+        }
+        syncAssistantWaitStatus(viewedRun());
+    }
+
+    function assistantReplyHasContent(run, contentEl) {
+        if (run && (String(run.raw || '').trim() || String(run.thinking || '').trim())) return true;
+        if (!contentEl) return false;
+        return !!(String(contentEl.dataset.raw || '').trim() || String(contentEl.dataset.thinking || '').trim());
+    }
+
+    function clearAssistantWaitStatus(run) {
+        if (!run || !run.assistantEl) return;
+        const wait = run.assistantEl.querySelector('.assistant-wait-status');
+        if (wait) wait.remove();
+    }
+
+    function syncAssistantWaitStatus(run) {
+        if (!run || !run.assistantEl || !isViewing(run.conversationId)) return;
+        const contentEl = run.assistantEl;
+        if (assistantReplyHasContent(run, contentEl)) {
+            clearAssistantWaitStatus(run);
+            return;
+        }
+        const hud = hudFor(run);
+        const phase = String(hud.phase || '').trim() || 'Reading prompt';
+        const detail = String(hud.detail || '').trim();
+        let wait = contentEl.querySelector('.assistant-wait-status');
+        if (!wait) {
+            contentEl.innerHTML = '';
+            wait = document.createElement('div');
+            wait.className = 'assistant-wait-status';
+            wait.setAttribute('role', 'status');
+            const phaseEl = document.createElement('div');
+            phaseEl.className = 'assistant-wait-phase';
+            const detailEl = document.createElement('div');
+            detailEl.className = 'assistant-wait-detail';
+            wait.appendChild(phaseEl);
+            wait.appendChild(detailEl);
+            contentEl.appendChild(wait);
+        }
+        const phaseEl = wait.querySelector('.assistant-wait-phase');
+        const detailEl = wait.querySelector('.assistant-wait-detail');
+        if (phaseEl) phaseEl.textContent = phase;
+        if (detailEl) {
+            detailEl.textContent = detail;
+            detailEl.hidden = !detail || detail === phase;
         }
     }
 
     function makeHud() {
         return {
             startedAt: Date.now(),
-            phase: 'Generating',
-            detail: pickRunLine('generate'),
+            phase: 'Reading prompt',
+            detail: 'Reading prompt',
             round: 1,
             maxRounds: Number(($('setting-max-tool-rounds') && $('setting-max-tool-rounds').value) || 12),
             outChars: 0,
             tool: '',
             thinkingLive: '',
-            thinkingOpen: thinkingExpanded()
+            thinkingOpen: thinkingExpanded(),
+            prefill: true,
+            liveDetail: true,
+            promptTokens: 0,
+            promptProcessed: 0,
+            promptCached: 0,
+            promptTps: null,
+            outputStarted: false
         };
     }
 
@@ -183,7 +262,8 @@
             const hudRun = viewed;
             if (!hudRun) return;
             runHud = hudRun.hud;
-            if (!runHud.tool && !runHud.thinkingLive && (runHud.phase === 'Generating' || runHud.phase === 'Continuing' || runHud.phase === 'Thinking' || runHud.phase === 'Writing')) {
+            const cannedPhase = runHud.phase === 'Generating' || runHud.phase === 'Continuing' || runHud.phase === 'Thinking' || runHud.phase === 'Writing';
+            if (!runHud.tool && !runHud.thinkingLive && !runHud.liveDetail && !isPrefillHud(runHud) && cannedPhase) {
                 const kind = runHud.phase === 'Thinking' ? 'thinking' : runHud.phase === 'Writing' ? 'writing' : runHud.phase === 'Continuing' ? 'continue' : 'generate';
                 runHud.detail = pickRunLine(kind);
             }
@@ -211,27 +291,87 @@
         return (tasks || []).map(task => `<li data-status="${task.status || 'pending'}">${planLabel(task.status)}: ${task.title || ''}</li>`).join('');
     }
 
+    function isPrefillHud(hud) {
+        if (!hud) return false;
+        return !!hud.prefill || hud.phase === 'Reading prompt' || hud.phase === 'Prefill';
+    }
+
+    function latestUserMessageText() {
+        if (lastUserText) return lastUserText;
+        const nodes = document.querySelectorAll('.user-message .message-content');
+        const last = nodes[nodes.length - 1];
+        return last ? String(last.textContent || '').trim() : '';
+    }
+
+    function isGreetingPlanTitle(title) {
+        const text = String(title || '').trim().toLowerCase().replace(/[!?.]+$/g, '');
+        if (!text) return false;
+        if (/^(ok so hi|hi there|hello there|hey there)$/.test(text)) return true;
+        return text.length <= 32 && /^(ok|okay|hi|hello|hey|yo|sup|thanks|thank you)(\s+(so\s+)?(hi|hello|hey|there))?$/.test(text);
+    }
+
+    function planTitleMatchesUser(title, userText) {
+        const step = String(title || '').trim();
+        const user = String(userText || '').trim();
+        if (!step || !user) return false;
+        return step === user || step === user.slice(0, 240);
+    }
+
+    function isVisibleSessionPlan(tasks, options) {
+        const items = tasks || [];
+        if (!items.length) return false;
+        const open = items.some(task => task.status !== 'done' && task.status !== 'cancelled');
+        if (!open) return false;
+        if (items.length > 1) return true;
+        const title = items[0] && items[0].title;
+        if (isGreetingPlanTitle(title)) return false;
+        const userText = (options && options.userText) || latestUserMessageText();
+        if (planTitleMatchesUser(title, userText)) return false;
+        return true;
+    }
+
     function renderPlan(tasks, visible) {
         const planEl = $('processing-plan');
         if (!planEl) return;
         const items = tasks || [];
-        planEl.hidden = !visible || !items.length;
+        const run = viewedRun();
+        const show = visible && isVisibleSessionPlan(items, { userText: (run && run.userText) || lastUserText });
+        planEl.hidden = !show;
         planEl.innerHTML = planItemsHtml(items);
         if (items.length) {
             lastSessionPlan = items;
-            renderSessionPlan(items, true);
+            renderSessionPlan(items, show);
         }
     }
 
-    function renderSessionPlan(tasks, visible) {
+    function sessionPlanCollapsed() {
+        return localStorage.getItem('sessionPlanCollapsed') === 'true';
+    }
+
+    function setSessionPlanCollapsed(collapsed) {
+        const panel = $('session-plan');
+        const toggle = $('session-plan-toggle');
+        localStorage.setItem('sessionPlanCollapsed', collapsed ? 'true' : 'false');
+        if (panel) panel.classList.toggle('collapsed', !!collapsed);
+        if (toggle) {
+            toggle.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+            toggle.title = collapsed ? 'Expand task list' : 'Collapse task list';
+            toggle.setAttribute('aria-label', collapsed ? 'Expand task list' : 'Collapse task list');
+            const icon = toggle.querySelector('i');
+            if (icon) icon.className = collapsed ? 'fas fa-chevron-right' : 'fas fa-chevron-down';
+        }
+    }
+
+    function renderSessionPlan(tasks, visible, options) {
         const panel = $('session-plan');
         const list = $('session-plan-list');
         if (!panel || !list) return;
         const items = tasks || [];
         lastSessionPlan = items;
-        const open = items.some(task => task.status !== 'done' && task.status !== 'cancelled');
-        panel.hidden = !visible || !items.length || !open;
+        const show = visible && isVisibleSessionPlan(items, options || {});
+        panel.hidden = !show;
         list.innerHTML = planItemsHtml(items);
+        setSessionPlanCollapsed(sessionPlanCollapsed());
         const statusEl = $('session-plan-status');
         if (statusEl) {
             const remaining = items.filter(task => task.status !== 'done' && task.status !== 'cancelled').length;
@@ -248,34 +388,101 @@
         }
     }
 
+    function quietWaitSeconds(message) {
+        const match = String(message || '').match(/Waiting on the model \((\d+)s quiet\)/i);
+        return match ? match[1] : '';
+    }
+
+    function isReadingPromptMessage(message) {
+        return /^Reading prompt/i.test(String(message || '').trim());
+    }
+
+    function outputHasStarted(hud, run) {
+        if (hud && (hud.outputStarted || hud.outChars > 0 || hud.thinkingLive)) return true;
+        return !!(run && (run.thinking || run.raw));
+    }
+
+    function applyPrefillFields(hud, event) {
+        if (event.prompt_tokens != null) hud.promptTokens = Number(event.prompt_tokens) || 0;
+        if (event.prompt_processed != null) hud.promptProcessed = Number(event.prompt_processed) || 0;
+        if (event.prompt_cached != null) hud.promptCached = Number(event.prompt_cached) || 0;
+        if (event.prompt_tps != null && event.prompt_tps !== '') hud.promptTps = Number(event.prompt_tps);
+        hud.prefill = true;
+        hud.liveDetail = true;
+    }
+
+    function keepThinkingLive(hud, run) {
+        if (hud.thinkingLive) return;
+        if (run && run.thinking) hud.thinkingLive = thinkingSnippet(run.thinking);
+    }
+
     function applyStatusEvent(event, run) {
         const hud = hudFor(run);
         if (event.round) hud.round = event.round;
         if (event.max_rounds) hud.maxRounds = event.max_rounds;
-        if (event.phase === 'continue') {
+        const started = outputHasStarted(hud, run);
+        if (event.phase === 'prefill') {
+            hud.phase = 'Reading prompt';
+            hud.detail = event.message || hud.detail || 'Reading prompt';
+            hud.tool = '';
+            applyPrefillFields(hud, event);
+            keepThinkingLive(hud, run);
+        } else if (event.phase === 'continue') {
             hud.phase = 'Continuing';
             hud.detail = pickRunLine('continue');
             hud.tool = '';
+            hud.prefill = false;
+            hud.liveDetail = false;
         } else if (event.phase === 'waiting' || event.phase === 'retry' || event.phase === 'loop') {
-            hud.phase = event.phase === 'waiting' ? 'Waiting' : event.phase === 'retry' ? 'Retrying' : 'Loop guard';
-            hud.detail = event.message;
-            hud.tool = '';
-            hud.thinkingLive = '';
+            const quietSecs = quietWaitSeconds(event.message);
+            const readingPrompt = isReadingPromptMessage(event.message);
+            if (event.phase === 'waiting' && !started && (quietSecs || readingPrompt)) {
+                hud.phase = 'Reading prompt';
+                hud.detail = quietSecs ? `Reading prompt (${quietSecs}s)` : (event.message || 'Reading prompt');
+                hud.tool = '';
+                applyPrefillFields(hud, event);
+                keepThinkingLive(hud, run);
+            } else {
+                hud.phase = event.phase === 'waiting' ? 'Waiting' : event.phase === 'retry' ? 'Retrying' : 'Loop guard';
+                hud.detail = event.message;
+                hud.tool = '';
+                hud.prefill = false;
+                hud.liveDetail = true;
+                if (hud.thinkingLive || (run && run.thinking)) {
+                    keepThinkingLive(hud, run);
+                } else if (event.phase !== 'waiting') {
+                    hud.thinkingLive = '';
+                }
+            }
         } else if (event.phase === 'tools_fallback') {
             hud.phase = 'Tool mode';
             hud.detail = event.message || 'Switching tool mode';
+            hud.liveDetail = true;
         } else if (event.phase === 'compact') {
             hud.phase = 'Caching';
             hud.detail = event.message || pickRunLine('compact');
             hud.tool = '';
+            hud.prefill = false;
+            hud.liveDetail = true;
         } else if (event.phase === 'limit') {
             hud.phase = 'Limit';
             hud.detail = event.message || 'Round limit reached';
+            hud.liveDetail = true;
         } else if (event.phase === 'generate') {
-            hud.phase = 'Generating';
-            hud.detail = pickRunLine('generate');
+            if (!started) {
+                hud.phase = 'Reading prompt';
+                hud.detail = (hud.detail && /^Reading prompt/i.test(hud.detail)) ? hud.detail : 'Reading prompt';
+                hud.prefill = true;
+                hud.liveDetail = true;
+            } else {
+                hud.phase = 'Generating';
+                hud.detail = pickRunLine('generate');
+                hud.prefill = false;
+                hud.liveDetail = false;
+            }
         } else if (event.message) {
             hud.detail = event.message;
+            hud.liveDetail = true;
         }
         if (run && String(run.conversationId) === currentConvId()) {
             runHud = hud;
@@ -640,7 +847,10 @@
     }
 
     function localAttachments() {
-        return Array.from(fileInput.files || []).map(file => {
+        const staged = (window.CodeChatAttachments && CodeChatAttachments.staged)
+            ? CodeChatAttachments.staged()
+            : [];
+        const picked = Array.from(fileInput.files || []).map(file => {
             const type = file.type || '';
             let kind = 'binary';
             if (type.startsWith('image/')) kind = 'image';
@@ -656,6 +866,7 @@
                     : ''
             };
         });
+        return staged.concat(picked);
     }
 
     function toolResultSummary(name, args, result) {
@@ -702,6 +913,10 @@
             $('approval-accept').focus();
             const finish = async (approved) => {
                 modal.style.display = 'none';
+                modal.onclick = null;
+                document.removeEventListener('keydown', onKey);
+                $('approval-accept').onclick = null;
+                $('approval-reject').onclick = null;
                 await fetch('/approve-command', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
@@ -709,8 +924,11 @@
                 });
                 resolve(approved);
             };
+            const onKey = (e) => { if (e.key === 'Escape') finish(false); };
             $('approval-accept').onclick = () => finish(true);
             $('approval-reject').onclick = () => finish(false);
+            modal.onclick = (e) => { if (e.target === modal) finish(false); };
+            document.addEventListener('keydown', onKey);
         });
     }
 
@@ -757,6 +975,7 @@
             if (window.CodeChatEmbed) CodeChatEmbed.hydrate(run.assistantEl);
         }
         renderThinking(run.assistantEl);
+        syncAssistantWaitStatus(run);
         container.scrollTop = container.scrollHeight;
     }
 
@@ -781,7 +1000,9 @@
         const form = submitEvent.target;
         const formData = new FormData(form);
         const prompt = formData.get('prompt') || '';
-        const attached = fileInput.files && fileInput.files.length;
+        const attached = (window.CodeChatAttachments && CodeChatAttachments.count)
+            ? CodeChatAttachments.count()
+            : (fileInput.files && fileInput.files.length);
         if (!prompt.trim() && !attached) return;
 
         if (viewedRun()) {
@@ -815,7 +1036,7 @@
                 const data = await resp.json();
                 if (!resp.ok) throw new Error(data.error || 'Failed to create new conversation');
                 currentConversationIdInput.value = data.conversation_id;
-                conversationList.insertBefore(createConversationListItem(data), conversationList.firstChild);
+                insertConversationListItem(createConversationListItem(data));
                 if (window.CodeChatPrivacy) CodeChatPrivacy.applyConversation({ mode: data.mode, messages: [] });
             }
         } catch (e) {
@@ -838,10 +1059,13 @@
             thinking: '',
             toolEvents: [],
             plan: [],
+            userText: String(prompt || '').trim(),
             hud: makeHud()
         };
+        lastUserText = String(prompt || '').trim();
         runs.set(runKey(convId), run);
         formData.set('conversation_id', convId);
+        if (window.CodeChatAttachments) CodeChatAttachments.appendTo(formData);
         if (window.CodeChatPrivacy) {
             try {
                 await CodeChatPrivacy.persistModeIfNeeded();
@@ -863,13 +1087,15 @@
         }));
         run.assistantEl = appendStreamingMessage('assistant');
         run.assistantEl.dataset.thinking = '';
+        syncAssistantWaitStatus(run);
         const privateToggle = $('private-mode-toggle');
         const planWasOn = planToggle && planToggle.checked;
         const privateWasOn = !privateToggle || privateToggle.checked;
         form.reset();
         if (privateToggle) privateToggle.checked = privateWasOn;
         if (planToggle) planToggle.checked = !!planWasOn;
-        fileNameSpan.textContent = 'Attach File';
+        if (window.CodeChatAttachments) CodeChatAttachments.clear();
+        else fileNameSpan.textContent = 'Attach File';
         syncRunUi();
         setStatus('Agent is working...', run);
 
@@ -930,6 +1156,9 @@
                         run.hud.phase = 'Writing';
                         run.hud.detail = 'Streaming the reply';
                         run.hud.tool = '';
+                        run.hud.prefill = false;
+                        run.hud.liveDetail = true;
+                        run.hud.outputStarted = true;
                         run.hud.thinkingLive = thinkingSnippet(run.thinking);
                         if (viewing) {
                             runHud = run.hud;
@@ -943,6 +1172,9 @@
                         run.hud.thinkingLive = thinkingSnippet(run.thinking);
                         run.hud.detail = run.hud.thinkingLive || 'Thinking';
                         run.hud.tool = '';
+                        run.hud.prefill = false;
+                        run.hud.liveDetail = true;
+                        run.hud.outputStarted = true;
                         if (viewing && run.assistantEl) {
                             runHud = run.hud;
                             renderRunHud();
@@ -958,6 +1190,8 @@
                         run.hud.phase = 'Tool';
                         run.hud.tool = toolLabel(event.name, event.arguments || {});
                         run.hud.detail = run.hud.tool;
+                        run.hud.prefill = false;
+                        run.hud.liveDetail = true;
                         run.hud.thinkingLive = thinkingSnippet(run.thinking);
                         if (viewing) {
                             runHud = run.hud;
@@ -1004,7 +1238,11 @@
                     if (event.type === 'plan') {
                         run.plan = event.tasks || [];
                         lastSessionPlan = run.plan;
-                        run.hud.detail = run.plan.some(task => task.status !== 'done') ? 'Working the remaining plan' : run.hud.detail;
+                        const showPlan = isVisibleSessionPlan(run.plan, { userText: run.userText || lastUserText });
+                        if (showPlan && run.plan.some(task => task.status !== 'done') && !isPrefillHud(run.hud) && !run.hud.thinkingLive) {
+                            run.hud.detail = 'Working the remaining plan';
+                            run.hud.liveDetail = true;
+                        }
                         if (viewing) {
                             renderPlan(run.plan, true);
                             runHud = run.hud;
@@ -1044,7 +1282,7 @@
                     }
                     showPendingChanges(completed.pending_changes || []);
                     updateTokenCounters(completed.total_tokens);
-                    renderSessionPlan(completed.plan || (completed.session && completed.session.plan) || [], true);
+                    renderSessionPlan(completed.plan || (completed.session && completed.session.plan) || [], true, { userText: run.userText || lastUserText });
                     await reloadCheckpoints();
                     await refreshBudget();
                     if (window.CodeChatPrivacy && completed.mode) {
@@ -1086,6 +1324,7 @@
                 }
             }
         } finally {
+            clearAssistantWaitStatus(run);
             runs.delete(runKey(convId));
             markConversationRunning(convId, false);
             syncRunUi();
@@ -1240,6 +1479,7 @@
         if ($('setting-show-thinking')) $('setting-show-thinking').checked = data.show_thinking !== false;
         if ($('setting-searxng-url')) $('setting-searxng-url').value = data.searxng_url || '';
         if ($('setting-max-tool-schema-tokens')) $('setting-max-tool-schema-tokens').value = data.max_tool_schema_tokens || '';
+        if ($('setting-source-roots')) $('setting-source-roots').value = data.source_roots || '';
         if (window.CodeChatPrivacy) CodeChatPrivacy.populateRuntimeChoices(data);
         localStorage.setItem('showThinking', data.show_thinking === false ? 'false' : 'true');
         await applyContextUi(data);
@@ -1266,7 +1506,8 @@
             vision_mode: $('setting-vision-mode').value,
             show_thinking: $('setting-show-thinking') ? $('setting-show-thinking').checked : true,
             searxng_url: $('setting-searxng-url') ? $('setting-searxng-url').value : '',
-            max_tool_schema_tokens: $('setting-max-tool-schema-tokens') ? $('setting-max-tool-schema-tokens').value : ''
+            max_tool_schema_tokens: $('setting-max-tool-schema-tokens') ? $('setting-max-tool-schema-tokens').value : '',
+            source_roots: $('setting-source-roots') ? $('setting-source-roots').value : ''
         };
         localStorage.setItem('showThinking', payload.show_thinking ? 'true' : 'false');
         document.querySelectorAll('.thinking-block').forEach(block => { block.open = !!payload.show_thinking; });
@@ -1301,6 +1542,41 @@
             showToast('Settings save failed', 'error');
         } finally {
             if (willReload) setRuntimeBusy(false);
+        }
+    }
+
+    async function addSourceFolder() {
+        try {
+            const resp = await fetch('/pick-folder', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ purpose: 'source_root' })
+            });
+            const data = await resp.json().catch(() => ({}));
+            if (data.cancelled) return;
+            if (!resp.ok || !data.path) {
+                showToast(data.error || 'Could not add source folder', 'error');
+                return;
+            }
+            const box = $('setting-source-roots');
+            if (!box) return;
+            const current = box.value.split(/\n+/).map(line => line.trim()).filter(Boolean);
+            if (!current.includes(data.path)) current.push(data.path);
+            box.value = current.join('\n');
+            const saved = await fetch('/settings', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ source_roots: box.value })
+            });
+            const savedData = await saved.json().catch(() => ({}));
+            if (!saved.ok) {
+                showToast(savedData.error || 'Could not save source folder', 'error');
+                return;
+            }
+            if (savedData.source_roots != null) box.value = savedData.source_roots;
+            showToast('Source folder saved', 'success');
+        } catch (err) {
+            showToast(err.message || 'Could not add source folder', 'error');
         }
     }
 
@@ -1340,9 +1616,23 @@
             });
         }
         refreshReviewSidebar();
+        setSessionPlanCollapsed(sessionPlanCollapsed());
+        if ($('session-plan-header')) {
+            $('session-plan-header').addEventListener('click', () => {
+                setSessionPlanCollapsed(!sessionPlanCollapsed());
+            });
+        }
         if ($('open-settings')) $('open-settings').addEventListener('click', openSettings);
         if ($('settings-save')) $('settings-save').addEventListener('click', saveSettings);
+        if ($('setting-source-roots-browse')) {
+            $('setting-source-roots-browse').addEventListener('click', addSourceFolder);
+        }
         if ($('settings-close')) $('settings-close').addEventListener('click', () => { $('settings-modal').style.display = 'none'; });
+        if ($('settings-modal')) {
+            $('settings-modal').addEventListener('click', (event) => {
+                if (event.target === $('settings-modal')) $('settings-modal').style.display = 'none';
+            });
+        }
         if ($('context-size-select')) {
             $('context-size-select').addEventListener('change', () => reloadContext($('context-size-select').value));
         }
@@ -1387,7 +1677,7 @@
         refreshBudget,
         reloadPending,
         onConversationShown,
-        showSessionPlan: (session) => renderSessionPlan((session && session.plan) || session || [], true),
+        showSessionPlan: (session) => renderSessionPlan((session && session.plan) || session || [], true, { restored: true, userText: lastUserText }),
         stopConversationRun: (conversationId) => stopRun(conversationId),
         isConversationRunning: (conversationId) => !!getRun(conversationId),
         runInProgress,

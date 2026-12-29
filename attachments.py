@@ -82,6 +82,63 @@ def save_upload(file_storage) -> Dict:
     return record
 
 
+def save_local_file(path: str) -> Dict:
+    """Copy a user-picked local file into the upload store."""
+    from paths import normalize_user_path, reject_network_path
+
+    raw = normalize_user_path(path)
+    reject_network_path(raw)
+    source = Path(raw).resolve()
+    reject_network_path(str(source))
+    if not source.is_file():
+        raise FileNotFoundError(f"File not found: {path}")
+    ensure_upload_dir()
+    original = _safe_name(source.name)
+    stored = f"{uuid.uuid4().hex}_{original}"
+    dest = UPLOAD_DIR / stored
+    dest.write_bytes(source.read_bytes())
+    kind = classify_media(original)
+    suffix = Path(original).suffix.lower()
+    mime = mime_for_path(original) if kind else (mimetypes.guess_type(original)[0] or "application/octet-stream")
+    record = {
+        "id": stored,
+        "name": original,
+        "path": str(dest),
+        "kind": kind or ("text" if suffix in TEXT_EXTENSIONS else "binary"),
+        "mime": mime,
+        "size": dest.stat().st_size,
+        "mtime": dest.stat().st_mtime,
+        "text": "",
+        "data_url": "",
+        "note": "",
+        "frames": 1,
+    }
+    if record["kind"] == "pdf":
+        record["text"] = extract_pdf_text(dest)
+    elif record["kind"] == "text" or suffix in TEXT_EXTENSIONS:
+        record["kind"] = "text"
+        record["text"] = dest.read_text(encoding="utf-8", errors="replace")
+    elif record["kind"] in ("image", "video"):
+        _fill_prepared_media(record, dest)
+    return record
+
+
+def load_saved_upload(upload_id: str) -> Dict:
+    stored = Path(upload_id or "").name
+    dest = (UPLOAD_DIR / stored).resolve()
+    if dest.parent != UPLOAD_DIR.resolve() or not dest.is_file():
+        raise FileNotFoundError("Attachment not found")
+    original = stored.split("_", 1)[1] if "_" in stored else stored
+    return hydrate_attachment({
+        "id": stored,
+        "name": original,
+        "kind": classify_media(original) or ("text" if Path(original).suffix.lower() in TEXT_EXTENSIONS else "binary"),
+        "mime": mime_for_path(original),
+        "size": dest.stat().st_size,
+        "mtime": dest.stat().st_mtime,
+    })
+
+
 def media_ref_from_path(path: str) -> Optional[Dict]:
     target = Path(path)
     kind = classify_media(str(target))

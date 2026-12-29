@@ -18,11 +18,11 @@ CodeChat opens its own window. If the local model is not running yet, CodeChat s
 
 You can keep `CodeChat.exe` in this project folder. On this PC, the model files and `llama-server` already live in `D:\llm`. CodeChat looks for that folder when it starts.
 
-From a source checkout, double-click `start-codechat.bat`, or use the CodeChat desktop shortcut. Those start the local model, start CodeChat, and open `http://127.0.0.1:5000` in your browser.
+From a source checkout, double-click `start-codechat.bat`, or use the CodeChat desktop shortcut. Those start the local model, start CodeChat, and open the same program window. On macOS use `CodeChat.app` or `bash ./start-codechat.sh`. On Linux use the `CodeChat` program or `bash ./start-codechat.sh`.
 
 ## What you need
 
-- A Windows PC for the one-click `CodeChat.exe` path
+- A Windows PC for the one-click `CodeChat.exe` path. macOS uses `CodeChat.app`. Linux uses the `CodeChat` program
 - The local model files (Ornith and Qwen4) and `llama-server`
 - On this PC, those files are already in `D:\llm`
 
@@ -88,7 +88,7 @@ You can add another local GGUF from Privacy status. Built-in Ornith and Qwen4 st
 
 ## Other computers
 
-The project can build portable apps for Windows, macOS, and Linux. On this Windows PC, the one-click path is `CodeChat.exe`. GitHub Actions can build zip packages for all three systems. Those packages are build targets for each operating system.
+The project can build portable apps for Windows, macOS, and Linux. Each app opens its own program window: a Windows window for `CodeChat.exe`, a Cocoa window for `CodeChat.app`, and a GTK or Qt window for the Linux `CodeChat` program. On this Windows PC, the one-click path is `CodeChat.exe`. GitHub Actions can build zip packages for all three systems.
 
 ## For builders
 
@@ -102,7 +102,7 @@ Technical start, config, and API details follow. Everyday users can stay with th
 | Default model | `ornith-uncensored` — Ornith-1.5-9B Uncensored Q4_K_M |
 | Backup model | `unbound-v2` — Qwen4-35B-A3B-Unbound v2.0 IQ4_XS |
 | Saved runtime | model id, context window, and MoE offload |
-| App | Flask on `127.0.0.1:5000` |
+| App | Native program window on Windows, macOS, and Linux. The window loads the local Flask app on `127.0.0.1:5000` |
 
 Set `LLM_ROOT` to the folder that holds llama.cpp, the GGUF files, and the start scripts. Ornith Q4_K_M is the daily coder. Qwen4 uses MoE offload when the GPU cannot hold the full model.
 
@@ -143,17 +143,14 @@ Source checkout:
 .\start-codechat.bat
 ```
 
-Manual start still works in two terminals:
+Manual start still works:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\start-model.ps1
+.\venv\Scripts\python.exe codechat_app.py
 ```
 
-```powershell
-.\venv\Scripts\python.exe app.py
-```
-
-Open `http://127.0.0.1:5000`.
+The program window loads `http://127.0.0.1:5000` inside CodeChat. That address stays on this PC. `CODECHAT_SERVER_ONLY=1` or `python app.py` with `CODECHAT_DEBUG=1` keeps a server-only process for debugging. Set `CODECHAT_ALLOW_BROWSER=1` only when the native window cannot start and you still need the local page.
 
 `CODECHAT_HOST` defaults to `127.0.0.1`. `CODECHAT_DEBUG=1` turns the Flask reloader back on.
 

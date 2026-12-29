@@ -4,6 +4,13 @@ from pathlib import Path
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from paths import isolate_test_data
+
+isolate_test_data()
+
 html = (ROOT / "templates" / "index.html").read_text(encoding="utf-8")
 failures = []
 

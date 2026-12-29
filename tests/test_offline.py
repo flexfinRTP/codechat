@@ -41,8 +41,32 @@ class OfflineAssetTests(unittest.TestCase):
         self.assertIn("../webfonts/fa-solid-900.woff2", fa)
 
     def test_launcher_files_exist(self):
-        for name in ("launcher.py", "start-codechat.bat", "start-codechat.ps1", "install-shortcut.ps1", "build-exe.ps1", "build-exe.sh", "codechat_app.py", "CodeChat.spec", ".github/workflows/build-codechat.yml"):
+        for name in (
+            "launcher.py",
+            "start-codechat.bat",
+            "start-codechat.ps1",
+            "start-codechat.sh",
+            "install-shortcut.ps1",
+            "install-shortcut.sh",
+            "build-exe.ps1",
+            "build-exe.sh",
+            "codechat_app.py",
+            "desktop.py",
+            "requirements-linux.txt",
+            "CodeChat.spec",
+            ".github/workflows/build-codechat.yml",
+        ):
             self.assertTrue((ROOT / name).is_file(), name)
+
+    def test_launchers_open_the_native_window(self):
+        launcher = (ROOT / "launcher.py").read_text(encoding="utf-8")
+        desktop_app = (ROOT / "codechat_app.py").read_text(encoding="utf-8")
+        desktop_helpers = (ROOT / "desktop.py").read_text(encoding="utf-8")
+        self.assertNotIn("webbrowser.open", launcher)
+        self.assertIn("codechat_app", launcher)
+        self.assertIn("start_native_window", desktop_app)
+        self.assertIn("browser_fallback_allowed", desktop_app)
+        self.assertIn("CODECHAT_ALLOW_BROWSER", desktop_helpers)
 
     def test_brand_icon_files_exist(self):
         ico = ROOT / "static" / "codechat.ico"
@@ -52,8 +76,11 @@ class OfflineAssetTests(unittest.TestCase):
         self.assertTrue(png.is_file())
         html = INDEX.read_text(encoding="utf-8")
         self.assertIn("codechat.ico", html)
+        self.assertIn("codechat-icon.png", html)
         shortcut = (ROOT / "install-shortcut.ps1").read_text(encoding="utf-8")
         self.assertIn("static\\codechat.ico", shortcut)
+        spec = (ROOT / "CodeChat.spec").read_text(encoding="utf-8")
+        self.assertIn("static/codechat.ico", spec)
 
     def test_runtime_reload_locks_chat(self):
         html = INDEX.read_text(encoding="utf-8")

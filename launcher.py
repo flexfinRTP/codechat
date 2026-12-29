@@ -1,4 +1,4 @@
-"""Start llama-server and CodeChat on this PC, then open the local UI."""
+"""Start llama-server and CodeChat on this PC, then open the native program window."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ import sys
 import time
 import urllib.error
 import urllib.request
-import webbrowser
 from pathlib import Path
 
 
@@ -24,8 +23,15 @@ PACKAGED_EXE = APP_ROOT / ("CodeChat.exe" if os.name == "nt" else "CodeChat")
 LLM_ROOT = resolve_llm_root()
 START_MODEL = LLM_ROOT / ("start-model.ps1" if os.name == "nt" else "start-model.sh")
 LOG_DIR = LLM_ROOT / "logs"
-CODECHAT_URL = "http://127.0.0.1:5000"
 CREATE_NO_WINDOW = 0x08000000
+
+
+def app_port() -> int:
+    return int(os.getenv("CODECHAT_PORT") or os.getenv("PORT") or "5000")
+
+
+def codechat_url() -> str:
+    return f"http://127.0.0.1:{app_port()}"
 
 
 def model_port() -> int:
@@ -111,8 +117,16 @@ def start_model() -> None:
     wait_for(lambda: port_open(model_port()) and http_ok(model_url()), 240, "llama-server")
 
 
+def desktop_command() -> list[str]:
+    if PACKAGED_EXE.is_file() and getattr(sys, "frozen", False) is False and not PYTHON.is_file():
+        return [str(PACKAGED_EXE)]
+    python = PYTHON if PYTHON.is_file() else Path(sys.executable)
+    return [str(python), str(APP_ROOT / "codechat_app.py")]
+
+
 def start_codechat() -> None:
-    if port_open(5000) and http_ok(CODECHAT_URL):
+    """Start the native window process when this launcher is not already that process."""
+    if port_open(app_port()) and http_ok(codechat_url()):
         return
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     log_path = LOG_DIR / "codechat.log"
@@ -121,14 +135,7 @@ def start_codechat() -> None:
     env["CODECHAT_DEBUG"] = "0"
     env["CODECHAT_HOST"] = "127.0.0.1"
     env.setdefault("LLM_ROOT", str(LLM_ROOT))
-    if PACKAGED_EXE.is_file() and getattr(sys, "frozen", False) is False and not PYTHON.is_file():
-        command = [str(PACKAGED_EXE)]
-    elif PYTHON.is_file():
-        command = [str(PYTHON), "app.py"]
-    elif PACKAGED_EXE.is_file():
-        command = [str(PACKAGED_EXE)]
-    else:
-        raise FileNotFoundError("CodeChat executable or venv Python was not found")
+    command = desktop_command()
     subprocess.Popen(
         command,
         cwd=str(APP_ROOT),
@@ -137,7 +144,7 @@ def start_codechat() -> None:
         env=env,
         creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0,
     )
-    wait_for(lambda: port_open(5000) and http_ok(CODECHAT_URL), 60, "CodeChat")
+    wait_for(lambda: port_open(app_port()) and http_ok(codechat_url()), 60, "CodeChat")
 
 
 def show_error(message: str) -> None:
@@ -154,8 +161,9 @@ def show_error(message: str) -> None:
 def main() -> int:
     try:
         start_model()
-        start_codechat()
-        webbrowser.open(CODECHAT_URL)
+        from codechat_app import main as desktop_main
+
+        desktop_main()
         return 0
     except Exception as exc:
         show_error(str(exc))

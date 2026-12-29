@@ -40,6 +40,8 @@ Thumbs.db
 
 # Specific to this project
 conversations.db
+*.db.backup-*
+workspace_state.json
 uploads/
 CodeChat.exe
 CodeChat
@@ -48,6 +50,7 @@ install.json
 models.json
 local_only.marker
 webview-private/
+codechat-window.lock
 wheelhouse/
 offline-bundle/
 

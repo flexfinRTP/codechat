@@ -23,6 +23,7 @@ DEFAULTS = {
     "show_thinking": os.getenv("SHOW_THINKING", "1") in ("1", "true", "True"),
     "searxng_url": os.getenv("SEARXNG_URL", ""),
     "max_tool_schema_tokens": int(os.getenv("MAX_TOOL_SCHEMA_TOKENS", "2048")),
+    "source_roots": os.getenv("CODECHAT_SOURCE_ROOTS", ""),
 }
 
 SETTING_KEYS = tuple(DEFAULTS.keys())
@@ -80,6 +81,7 @@ class SettingsStore:
         settings["temperature"] = min(2.0, max(0.0, settings["temperature"]))
         settings["searxng_url"] = str(settings.get("searxng_url") or "").strip()
         settings["max_tool_schema_tokens"] = max(256, min(int(settings.get("max_tool_schema_tokens") or 2048), 8192))
+        settings["source_roots"] = str(settings.get("source_roots") or "").strip()
         return settings
 
     def save(self, updates: Dict[str, Any]) -> Dict[str, Any]:
@@ -88,7 +90,7 @@ class SettingsStore:
             for key, value in updates.items():
                 if key not in DEFAULTS or value is None:
                     continue
-                if value == "" and key != "searxng_url":
+                if value == "" and key not in {"searxng_url", "source_roots"}:
                     continue
                 coerced = _coerce(key, value)
                 current[key] = coerced

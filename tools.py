@@ -10,6 +10,7 @@ import threading
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
+from harness_guard import arguments_are_broken, coerce_tool_arguments
 from media import classify_media
 from patches import apply_search_replace, apply_unified_diff, make_unified_diff
 from paths import reject_network_path
@@ -477,18 +478,8 @@ class ToolRuntime:
         return result
 
 
-def parse_tool_arguments(raw: Any) -> Dict[str, Any]:
-    if isinstance(raw, dict):
-        return raw
-    if not raw:
-        return {}
-    if isinstance(raw, str):
-        try:
-            parsed = json.loads(raw)
-            return parsed if isinstance(parsed, dict) else {}
-        except json.JSONDecodeError:
-            return {}
-    return {}
+def parse_tool_arguments(raw: Any, tool_name: str = "") -> Dict[str, Any]:
+    return coerce_tool_arguments(raw, tool_name)
 
 
 TOOL_CALL_BLOCK = re.compile(r"<tool_call>\s*([\s\S]*?)\s*</tool_call>", re.IGNORECASE)
@@ -515,12 +506,19 @@ def parse_text_tool_calls(text: str, allowed_names: Optional[Any] = None) -> Lis
         name = data.get("name") or data.get("function")
         arguments = data.get("arguments") or data.get("parameters") or {}
         if name:
-            calls.append({"id": f"text-{len(calls)+1}", "name": name, "arguments": parse_tool_arguments(arguments)})
+            calls.append({
+                "id": f"text-{len(calls)+1}",
+                "name": name,
+                "arguments": parse_tool_arguments(arguments, name),
+                "broken": arguments_are_broken(arguments, name),
+            })
     for match in QWEN_TOOL.finditer(text or ""):
+        raw_args = match.group(2).strip()
         calls.append({
             "id": f"qwen-{len(calls)+1}",
             "name": match.group(1),
-            "arguments": parse_tool_arguments(match.group(2).strip()),
+            "arguments": parse_tool_arguments(raw_args, match.group(1)),
+            "broken": arguments_are_broken(raw_args, match.group(1)),
         })
     if allowed is None:
         return calls

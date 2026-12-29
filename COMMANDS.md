@@ -29,11 +29,12 @@ powershell -ExecutionPolicy Bypass -File .\start-model.ps1 -Context 8192
 powershell -ExecutionPolicy Bypass -File .\start-model.ps1 -Context 32768
 powershell -ExecutionPolicy Bypass -File .\start-model.ps1 -Context 65536
 
-# Start CodeChat, llama-server, and the browser
+# Start CodeChat, llama-server, and the program window
 .\start-codechat.bat
 .\CodeChat.exe
 # Double-click CodeChat.exe to open the CodeChat program window
 powershell -ExecutionPolicy Bypass -File .\start-codechat.ps1
+bash ./start-codechat.sh
 
 # Build the portable Windows exe (no installer)
 powershell -ExecutionPolicy Bypass -File .\build-exe.ps1
@@ -46,12 +47,14 @@ bash ./build-exe.sh
 
 # Recreate the desktop shortcut
 powershell -ExecutionPolicy Bypass -File .\install-shortcut.ps1
+bash ./install-shortcut.sh
 
-# Start CodeChat only
+# Start the CodeChat program window
+.\venv\Scripts\python.exe codechat_app.py
+
+# Server-only debug start
+$env:CODECHAT_SERVER_ONLY = "1"
 .\venv\Scripts\python.exe app.py
-
-# Open CodeChat
-Start-Process http://127.0.0.1:5000
 
 # Start OpenCode against the same llama-server
 opencode

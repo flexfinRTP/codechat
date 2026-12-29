@@ -19,14 +19,16 @@ from attachments import (
     tool_media_message,
 )
 from harness_guard import (
+    FIRST_TOKEN_TIMEOUT,
     HEARTBEAT,
     LOOP_STOP,
     LOOP_WARN,
+    PREFILL_HEARTBEAT_SECONDS,
     RESUME_MID_OUTPUT,
-    TRUNCATED_CALL_ERROR,
     LoopDetector,
     StreamStalled,
     arguments_are_broken,
+    truncated_call_error,
     encode_tool_result,
     has_open_fence,
     recap_request,
@@ -34,6 +36,7 @@ from harness_guard import (
     tool_result_limit,
     watch_stream,
 )
+from slot_status import model_wait_status
 from runtime_control import detect_video, detect_vision
 from context_budget import apply_history_summary, compact_run_messages, fit_context
 from patches import hunks_from_texts, make_unified_diff
@@ -226,13 +229,13 @@ def _accumulate_tool_delta(store: Dict[int, Dict[str, Any]], tool_delta, fallbac
                 current = slot["arguments"] or ""
                 if not current or fragment == current:
                     slot["arguments"] = fragment
-                elif fragment.startswith(current):
+                elif len(fragment) > len(current) and fragment.startswith(current):
                     # Some servers resend the arguments built so far.
                     slot["arguments"] = fragment
-                elif current.startswith(fragment):
-                    # Older/shorter snapshot of the same arguments.
-                    pass
                 else:
+                    # Keep every incremental token. Partial JSON can look
+                    # repairable before the stream finishes, so validity
+                    # checks must not drop later fragments such as "status".
                     slot["arguments"] = current + fragment
 
 
@@ -334,6 +337,36 @@ def stream_completion(client: OpenAI, settings: dict, messages: List[dict], use_
 
 def _waiting_status(seconds: int) -> Dict[str, Any]:
     return {"type": "status", "phase": "waiting", "message": f"Waiting on the model ({seconds}s quiet)"}
+
+
+def _model_wait_status(seconds: int, tokens_started: bool, settings: dict) -> Dict[str, Any]:
+    return model_wait_status(
+        seconds,
+        tokens_started,
+        settings.get("base_url"),
+        first_timeout=FIRST_TOKEN_TIMEOUT,
+    )
+
+
+def _chunk_has_output(chunk: Any) -> bool:
+    if not chunk or not getattr(chunk, "choices", None):
+        return False
+    choice = chunk.choices[0]
+    delta = getattr(choice, "delta", None)
+    if delta is None:
+        return bool(getattr(choice, "message", None))
+    if getattr(delta, "content", None) or getattr(delta, "reasoning_content", None) or getattr(delta, "tool_calls", None):
+        return True
+    message_obj = getattr(choice, "message", None)
+    return bool(message_obj and getattr(message_obj, "tool_calls", None))
+
+
+def _watch_completion(client, settings, messages, use_tools, cancel):
+    return watch_stream(
+        lambda: stream_completion(client, settings, messages, use_tools),
+        cancel,
+        prefill_heartbeat=PREFILL_HEARTBEAT_SECONDS,
+    )
 
 
 def normalize_plan(raw: Any) -> List[dict]:
@@ -568,11 +601,19 @@ def run_agent(
             request = recap_request(recap, history[upto:dropped])
             recap_settings = dict(settings, max_tokens=700, temperature=0.2, reasoning_effort="off")
             text = ""
+            recap_quiet = time.monotonic()
+            recap_started = False
             try:
-                for chunk in watch_stream(lambda: stream_completion(client, recap_settings, request, False), run.cancel):
+                for chunk in _watch_completion(client, recap_settings, request, False, run.cancel):
                     if chunk is HEARTBEAT:
-                        yield {"type": "status", "phase": "compact", "message": "Summarizing earlier turns"}
-                    elif chunk.choices:
+                        wait = _model_wait_status(int(time.monotonic() - recap_quiet), recap_started, recap_settings)
+                        if wait.get("phase") == "prefill":
+                            yield wait
+                        else:
+                            yield {"type": "status", "phase": "compact", "message": "Summarizing earlier turns"}
+                    elif _chunk_has_output(chunk):
+                        recap_started = True
+                        recap_quiet = time.monotonic()
                         text += chunk.choices[0].delta.content or ""
             except Exception as exc:  # the clipped digest from fit_context still applies
                 logger.warning("Could not summarize earlier turns: %s", exc)
@@ -598,12 +639,14 @@ def run_agent(
         restored_plan = normalize_plan(session.get("plan") or [])
     plan = seed_plan(task_text, restored_plan)
     plan_updated = bool(restored_plan)
+    show_plan = bool(restored_plan and pending_tasks(plan))
     empty_retries = 0
     loops = LoopDetector()
     looping = False
     cut_reply = False  # the last visible part ended at the output limit
     low_effort = False
-    yield {"type": "plan", "tasks": plan}
+    if show_plan:
+        yield {"type": "plan", "tasks": plan}
 
     def add_visible(text: str, cut: bool) -> None:
         nonlocal cut_reply
@@ -707,12 +750,13 @@ def run_agent(
             try:
                 message_tool_calls = []
                 quiet_since = time.monotonic()
-                for chunk in watch_stream(
-                    lambda: stream_completion(client, request_settings, messages, use_tools), run.cancel
-                ):
+                tokens_started = False
+                for chunk in _watch_completion(client, request_settings, messages, use_tools, run.cancel):
                     if chunk is HEARTBEAT:
-                        yield _waiting_status(int(time.monotonic() - quiet_since))
+                        yield _model_wait_status(int(time.monotonic() - quiet_since), tokens_started, request_settings)
                         continue
+                    if _chunk_has_output(chunk):
+                        tokens_started = True
                     quiet_since = time.monotonic()
                     if not chunk.choices:
                         continue
@@ -859,8 +903,8 @@ def run_agent(
                 native_calls.append({
                     "id": slot["id"] or f"call-{round_index}-{index}",
                     "name": slot["name"],
-                    "arguments": parse_tool_arguments(slot["arguments"]),
-                    "broken": arguments_are_broken(slot["arguments"]),
+                    "arguments": parse_tool_arguments(slot["arguments"], slot["name"]),
+                    "broken": arguments_are_broken(slot["arguments"], slot["name"]),
                 })
         # Native calls already name the tool. Building schemas here would probe
         # /props (detect_vision) after every round and can stall Stop for seconds.
@@ -871,11 +915,14 @@ def run_agent(
                 for schema in run_tool_schemas(settings)
                 if (schema.get("function") or {}).get("name")
             ]
-        text_calls = [] if native_calls else parse_text_tool_calls(
+        text_calls = [] if native_calls and not any(call.get("broken") for call in native_calls) else parse_text_tool_calls(
             collected,
             allowed_names=allowed_names,
         )
-        calls = native_calls or text_calls
+        if native_calls and any(call.get("broken") for call in native_calls) and text_calls and not any(call.get("broken") for call in text_calls):
+            calls = text_calls
+        else:
+            calls = native_calls or text_calls
 
         if not calls:
             if visible:
@@ -907,7 +954,8 @@ def run_agent(
                     "max_rounds": max_rounds,
                     "message": "Plan still has remaining steps; continuing",
                 }
-                yield {"type": "plan", "tasks": plan}
+                if show_plan or plan_updated:
+                    yield {"type": "plan", "tasks": plan}
                 continue
             if not plan_updated and len(tool_trace) < 3 and (visible or "").strip() and finish_reason != "length" and not incomplete_language(visible):
                 for task in plan:
@@ -1001,7 +1049,7 @@ def run_agent(
             }
             result = None
             if call.get("broken"):
-                result = {"ok": False, "error": TRUNCATED_CALL_ERROR}
+                result = {"ok": False, "error": truncated_call_error(call.get("name") or "")}
             elif call.get("refused"):
                 result = {"ok": False, "error": call.get("error") or f"Tool {call['name']!r} is not available", "refused": True}
             elif registry is not None and policy is not None:
@@ -1091,6 +1139,7 @@ def run_agent(
                         "pending": [task["title"] for task in pending_tasks(plan)],
                         "todos": plan,
                     }
+                    show_plan = True
                     yield {"type": "plan", "tasks": plan}
                 else:
                     item["result"] = yield from execute_live(runtime, call, run)
@@ -1131,7 +1180,11 @@ def run_agent(
             if repeats >= LOOP_WARN:
                 content += f"\nLOOP WARNING: this exact call gave this exact result {repeats} times. Do something different or finish."
                 yield {"type": "status", "phase": "loop", "message": f"Repeated {call['name']} {repeats} times; redirecting"}
+            if call["name"] == "update_plan" and isinstance(result, dict) and result.get("ok") is False:
+                content += "\nSkip update_plan and continue the actual work. The current task list can stay as it is."
             looping = looping or repeats >= LOOP_STOP
+            if call["name"] == "update_plan" and isinstance(result, dict) and result.get("ok") is False and repeats >= 2:
+                looping = True
             messages.append({
                 "role": "tool",
                 "tool_call_id": call["id"],
@@ -1209,10 +1262,13 @@ def run_agent(
         finish_reason = None
         try:
             quiet_since = time.monotonic()
-            for chunk in watch_stream(lambda: stream_completion(client, settings, messages, False), run.cancel):
+            tokens_started = False
+            for chunk in _watch_completion(client, settings, messages, False, run.cancel):
                 if chunk is HEARTBEAT:
-                    yield _waiting_status(int(time.monotonic() - quiet_since))
+                    yield _model_wait_status(int(time.monotonic() - quiet_since), tokens_started, settings)
                     continue
+                if _chunk_has_output(chunk):
+                    tokens_started = True
                 quiet_since = time.monotonic()
                 if not chunk.choices:
                     continue
@@ -1267,7 +1323,8 @@ def run_agent(
     if not response_text:
         response_text = fallback_output(task_text, plan, tool_trace)
         yield {"type": "token", "text": response_text}
-    yield {"type": "plan", "tasks": plan}
+    if show_plan or plan_updated:
+        yield {"type": "plan", "tasks": plan}
     yield {
         "type": "done",
         "response": response_text,

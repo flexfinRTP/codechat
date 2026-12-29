@@ -52,6 +52,12 @@ hiddenimports = [
     "app",
     "cursor_gateway",
     "launcher",
+    "desktop",
+    "codechat_app",
+    "picker",
+    "source_roots",
+    "workspace_recents",
+    "slot_status",
 ]
 datas = [
     ("templates", "templates"),
@@ -104,7 +110,12 @@ if sys.platform == "win32":
 elif sys.platform == "darwin":
     hiddenimports += ["webview.platforms.cocoa"]
 else:
-    hiddenimports += ["webview.platforms.qt", "qtpy", "PyQt6"]
+    hiddenimports += [
+        "webview.platforms.qt",
+        "webview.platforms.gtk",
+        "qtpy",
+        "PyQt6",
+    ]
 
 a = Analysis(
     ["codechat_app.py"],

@@ -5,7 +5,9 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="codechat-token" content="{{ codechat_token }}">
     <title>CodeChat Agent</title>
-    <link rel="icon" href="{{ url_for('static', filename='codechat.ico') }}">
+    <link rel="icon" href="{{ url_for('static', filename='codechat.ico') }}" sizes="any">
+    <link rel="icon" type="image/png" href="{{ url_for('static', filename='codechat-icon.png') }}">
+    <link rel="apple-touch-icon" href="{{ url_for('static', filename='codechat-icon.png') }}">
     <link rel="stylesheet" href="{{ url_for('static', filename='vendor/fontawesome/css/all.min.css') }}">
     <link rel="stylesheet" href="{{ url_for('static', filename='vendor/fonts/fonts.css') }}">
     <link rel="stylesheet" href="{{ url_for('static', filename='vendor/prism/prism-tomorrow.min.css') }}">
@@ -37,7 +39,7 @@
                     <span class="agent-badge">Agent</span>
                 </div>
                 <div class="sidebar-actions">
-                    <button id="new-conversation-btn" title="New Conversation" class="icon-btn primary">
+                    <button id="new-workspace-btn" title="Open Folder" aria-label="Open Folder" class="icon-btn primary">
                         <i class="fas fa-plus"></i>
                     </button>
                     <button id="toggle-sidebar" title="Toggle Sidebar" class="icon-btn">
@@ -50,9 +52,9 @@
             <div class="workspace-selector" id="workspace-selector">
                 <div class="workspace-input-row">
                     <label class="visually-hidden" for="workspace-path-input">Workspace folder</label>
-                    <input type="text" id="workspace-path-input" placeholder="Select workspace folder..."
+                    <input type="text" id="workspace-path-input" placeholder="Open Folder"
                            class="workspace-path-input" readonly>
-                    <button id="browse-workspace-btn" class="icon-btn" title="Browse Folders" aria-label="Browse folders">
+                    <button id="browse-workspace-btn" class="icon-btn" title="Open Folder" aria-label="Open Folder">
                         <i class="fas fa-folder-open"></i>
                     </button>
                     <button id="clear-workspace-btn" class="icon-btn small" title="Clear Workspace" aria-label="Clear workspace" style="display:none;">
@@ -159,20 +161,11 @@
                             <select id="context-size-select" aria-label="Context size"></select>
                         </label>
                         <span class="token-stat" title="Context window usage"><i class="fas fa-chart-bar"></i> <span id="budget-tokens">0</span>/<span id="budget-window">0</span></span>
-                        <button id="toggle-thinking" title="Collapse or expand thinking" class="icon-btn">
-                            <i class="fas fa-brain"></i>
-                        </button>
-                        <button id="open-privacy" title="Privacy status" class="icon-btn" aria-label="Privacy status">
-                            <i class="fas fa-shield-alt"></i>
-                        </button>
                         <button id="open-settings" title="Runtime settings" class="icon-btn" aria-label="Runtime settings">
                             <i class="fas fa-gear"></i>
                         </button>
                         <button id="toggle-theme" title="Toggle Theme" class="icon-btn">
                             <i class="fas fa-moon"></i>
-                        </button>
-                        <button id="toggle-review-sidebar" title="Toggle review sidebar" class="icon-btn">
-                            <i class="fas fa-code-compare"></i>
                         </button>
                     </div>
                 </div>
@@ -184,8 +177,8 @@
                     <div class="run-hud-top">
                         <div class="processing-spinner"></div>
                         <div class="run-hud-copy">
-                            <div id="processing-phase" class="run-hud-phase">Generating</div>
-                            <div id="processing-status" class="run-hud-detail">Working the prompt</div>
+                            <div id="processing-phase" class="run-hud-phase">Reading prompt</div>
+                            <div id="processing-status" class="run-hud-detail">Reading prompt</div>
                             <div id="processing-thinking" class="run-hud-thinking" hidden></div>
                         </div>
                     </div>
@@ -224,7 +217,7 @@
                     <p>Select a workspace and start coding with your AI agent.</p>
                     <div class="welcome-actions">
                         <button type="button" id="welcome-browse-btn" class="primary-btn">
-                            <i class="fas fa-folder-open"></i> Select Workspace
+                            <i class="fas fa-folder-open"></i> Open Folder
                         </button>
                         <button type="button" id="welcome-new-chat-btn" class="secondary-btn">
                             <i class="fas fa-plus"></i> New Chat
@@ -234,7 +227,10 @@
             </div>
 
             <aside id="session-plan" class="session-plan" hidden>
-                <div class="session-plan-header">
+                <div class="session-plan-header" id="session-plan-header">
+                    <button type="button" id="session-plan-toggle" class="session-plan-toggle" aria-expanded="true" title="Collapse task list" aria-label="Collapse task list">
+                        <i class="fas fa-chevron-down"></i>
+                    </button>
                     <strong>Task list</strong>
                     <span id="session-plan-status">Open steps stay here if the chat is summarized</span>
                 </div>
@@ -265,10 +261,10 @@
                             <div class="file-upload">
                                 <input type="file" id="file" name="file" class="file-input" multiple
                                        accept=".txt,.js,.py,.html,.css,.json,.xml,.yaml,.md,.ts,.jsx,.tsx,.go,.rs,.java,.kt,.rb,.php,.cs,.cpp,.c,.h,.sql,.sh,.bat,.ps1,.toml,.ini,.cfg,.env,.png,.jpg,.jpeg,.gif,.webp,.svg,.bmp,.pdf,.mp3,.wav,.mp4,.webm">
-                                <label for="file" class="file-label">
+                                <button type="button" id="attach-file-btn" class="file-label">
                                     <i class="fas fa-paperclip"></i>
                                     <span id="file-name">Attach File</span>
-                                </label>
+                                </button>
                             </div>
                             <label class="private-mode-control" id="private-mode-control" title="Private mode keeps this chat on this machine">
                                 <input type="checkbox" id="private-mode-toggle" checked aria-label="Private mode">
@@ -457,6 +453,14 @@
                     </select>
                 </label>
                 <label>Expand thinking <input id="setting-show-thinking" type="checkbox" checked></label>
+                <button type="button" id="open-privacy" class="secondary-btn settings-privacy-btn" title="Privacy status" aria-label="Privacy status">
+                    <i class="fas fa-shield-alt"></i> Privacy status
+                </button>
+                <label>Source folders
+                    <textarea id="setting-source-roots" rows="3" placeholder="One folder per line. Workspace and file pickers stay inside these folders."></textarea>
+                </label>
+                <p class="settings-note">Pickers use the system file explorer and only allow folders listed here. This is stored on this PC, not in the app build.</p>
+                <button type="button" id="setting-source-roots-browse" class="secondary-btn">Add source folder</button>
             </div>
             <div class="modal-footer">
                 <button id="settings-save" class="primary-btn">Save</button>
@@ -499,7 +503,7 @@
         </div>
     </div>
 
-    <div id="connected-confirm-modal" class="modal-overlay" hidden role="dialog" aria-labelledby="connected-confirm-title" aria-describedby="connected-confirm-copy" aria-modal="true">
+    <div id="connected-confirm-modal" class="modal-overlay" hidden style="display:none;" role="dialog" aria-labelledby="connected-confirm-title" aria-describedby="connected-confirm-copy" aria-modal="true">
         <div class="modal connected-confirm-modal">
             <div class="modal-header">
                 <h3 id="connected-confirm-title">Turn off Private mode?</h3>
@@ -520,7 +524,7 @@
         </div>
     </div>
 
-    <div id="remote-confirm-modal" class="modal-overlay" hidden role="dialog" aria-labelledby="remote-confirm-title" aria-describedby="remote-confirm-copy" aria-modal="true">
+    <div id="remote-confirm-modal" class="modal-overlay" hidden style="display:none;" role="dialog" aria-labelledby="remote-confirm-title" aria-describedby="remote-confirm-copy" aria-modal="true">
         <div class="modal connected-confirm-modal">
             <div class="modal-header">
                 <h3 id="remote-confirm-title">Open an outside link?</h3>
@@ -536,12 +540,12 @@
         </div>
     </div>
 
-    <div id="workspace-warning-modal" class="modal-overlay" hidden role="dialog" aria-labelledby="workspace-warning-title" aria-modal="true">
+    <div id="workspace-warning-modal" class="modal-overlay" hidden style="display:none;" role="dialog" aria-labelledby="workspace-warning-title" aria-modal="true">
         <div class="modal">
             <div class="modal-header">
                 <h3 id="workspace-warning-title">Shared folder warning</h3>
             </div>
-            <p class="concurrent-run-copy" id="workspace-warning-copy"></p>
+            <p class="concurrent-run-copy" id="workspace-warning-copy">This folder was used by a private chat. A connected chat can let outside tools and networks read files from it. CodeChat is not collecting that data. Continue?</p>
             <div class="modal-footer">
                 <button type="button" id="workspace-warning-cancel" class="secondary-btn">Cancel</button>
                 <button type="button" id="workspace-warning-confirm" class="primary-btn">Continue</button>
@@ -549,7 +553,7 @@
         </div>
     </div>
 
-    <div id="mcp-approve-modal" class="modal-overlay" hidden role="dialog" aria-labelledby="mcp-approve-title" aria-modal="true">
+    <div id="mcp-approve-modal" class="modal-overlay" hidden style="display:none;" role="dialog" aria-labelledby="mcp-approve-title" aria-modal="true">
         <div class="modal">
             <div class="modal-header">
                 <h3 id="mcp-approve-title">Approve MCP server</h3>
@@ -563,7 +567,7 @@
         </div>
     </div>
 
-    <div id="privacy-modal" class="modal-overlay" hidden role="dialog" aria-labelledby="privacy-title" aria-modal="true">
+    <div id="privacy-modal" class="modal-overlay" hidden style="display:none;" role="dialog" aria-labelledby="privacy-title" aria-modal="true">
         <div class="modal modal-wide">
             <div class="modal-header">
                 <h3 id="privacy-title">Privacy status</h3>

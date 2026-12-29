@@ -142,9 +142,6 @@
         const item = document.querySelector('.conversation-item[data-conv-id="' + convId() + '"]');
         decorateConversationItem(item, currentMode);
         hideBannerIfDismissed();
-        if (data && data.workspace_warning && data.workspace_warning.needed) {
-            confirmWorkspace(data.workspace_warning);
-        }
         refreshStatus().catch(function (err) { toast(err.message, 'error'); });
         refreshSkills().catch(function (err) { toast(err.message, 'error'); });
     }
@@ -154,12 +151,35 @@
         chatEmpty = true;
         connectedAcknowledged = false;
         setModeUi();
-        hideBanner(true);
+        hideStartupModals();
     }
 
     function lockAfterMessage() {
         chatEmpty = false;
         setModeUi();
+    }
+
+    function showOverlay(modal) {
+        if (!modal) return;
+        modal.hidden = false;
+        modal.style.display = 'flex';
+    }
+
+    function hideOverlay(modal) {
+        if (!modal) return;
+        modal.style.display = 'none';
+        modal.hidden = true;
+    }
+
+    function hideStartupModals() {
+        [
+            'connected-confirm-modal',
+            'remote-confirm-modal',
+            'workspace-warning-modal',
+            'mcp-approve-modal',
+            'privacy-modal'
+        ].forEach(function (id) { hideOverlay($(id)); });
+        hideBanner(true);
     }
 
     function confirmRemote(href) {
@@ -173,12 +193,10 @@
                 return;
             }
             if (url) url.textContent = href || '';
-            modal.hidden = false;
-            modal.style.display = 'flex';
+            showOverlay(modal);
             cancel.focus();
             const finish = function (ok) {
-                modal.style.display = 'none';
-                modal.hidden = true;
+                hideOverlay(modal);
                 cancel.onclick = null;
                 accept.onclick = null;
                 modal.onclick = null;
@@ -201,12 +219,10 @@
                 resolve(false);
                 return;
             }
-            modal.hidden = false;
-            modal.style.display = 'flex';
+            showOverlay(modal);
             cancel.focus();
             const finish = function (ok) {
-                modal.style.display = 'none';
-                modal.hidden = true;
+                hideOverlay(modal);
                 cancel.onclick = null;
                 accept.onclick = null;
                 modal.onclick = null;
@@ -342,13 +358,16 @@
             }
             copy.textContent = (warning && (warning.message || warning.detail)) ||
                 'This folder was used by a private chat. A connected chat can let outside tools and networks read files from it. CodeChat is not collecting that data. Continue?';
-            modal.hidden = false;
-            modal.style.display = 'flex';
+            showOverlay(modal);
+            const confirmBtn = $('workspace-warning-confirm');
+            const cancelBtn = $('workspace-warning-cancel');
+            if (cancelBtn) cancelBtn.focus();
             const finish = async function (ok) {
-                modal.style.display = 'none';
-                modal.hidden = true;
-                $('workspace-warning-confirm').onclick = null;
-                $('workspace-warning-cancel').onclick = null;
+                hideOverlay(modal);
+                if (confirmBtn) confirmBtn.onclick = null;
+                if (cancelBtn) cancelBtn.onclick = null;
+                modal.onclick = null;
+                modal._cancelWorkspace = null;
                 if (!ok) {
                     resolve(false);
                     return;
@@ -368,8 +387,10 @@
                     resolve(false);
                 }
             };
-            $('workspace-warning-confirm').onclick = function () { finish(true); };
-            $('workspace-warning-cancel').onclick = function () { finish(false); };
+            if (confirmBtn) confirmBtn.onclick = function () { finish(true); };
+            if (cancelBtn) cancelBtn.onclick = function () { finish(false); };
+            modal.onclick = function (event) { if (event.target === modal) finish(false); };
+            modal._cancelWorkspace = function () { finish(false); };
         });
     }
 
@@ -683,9 +704,13 @@
         if (!modal || !preview) return;
         if (name) name.textContent = server.name || '';
         preview.textContent = commandPreview(server) || '(no command or URL)';
-        modal.hidden = false;
-        modal.style.display = 'flex';
-        $('mcp-approve-confirm').focus();
+        showOverlay(modal);
+        if ($('mcp-approve-confirm')) $('mcp-approve-confirm').focus();
+    }
+
+    function closeMcpApprove() {
+        hideOverlay($('mcp-approve-modal'));
+        pendingApprove = null;
     }
 
     async function confirmMcpApprove() {
@@ -700,9 +725,7 @@
                 body: JSON.stringify(body)
             });
             const data = await readJson(resp);
-            $('mcp-approve-modal').style.display = 'none';
-            $('mcp-approve-modal').hidden = true;
-            pendingApprove = null;
+            closeMcpApprove();
             toast('Approved ' + (data.name || name), 'success');
             await refreshMcp();
         } catch (err) {
@@ -791,8 +814,7 @@
     async function openPrivacyPanel() {
         const modal = $('privacy-modal');
         if (!modal) return;
-        modal.hidden = false;
-        modal.style.display = 'flex';
+        showOverlay(modal);
         try {
             await refreshStatus();
             await refreshMcp();
@@ -806,11 +828,7 @@
     }
 
     function closePrivacyPanel() {
-        const modal = $('privacy-modal');
-        if (modal) {
-            modal.style.display = 'none';
-            modal.hidden = true;
-        }
+        hideOverlay($('privacy-modal'));
     }
 
     function bind() {
@@ -823,41 +841,67 @@
         if ($('mcp-preset-add')) $('mcp-preset-add').addEventListener('click', addMcpFromPreset);
         if ($('mcp-add-transport')) $('mcp-add-transport').addEventListener('change', syncMcpTransportFields);
         if ($('mcp-approve-confirm')) $('mcp-approve-confirm').addEventListener('click', confirmMcpApprove);
-        if ($('mcp-approve-cancel')) $('mcp-approve-cancel').addEventListener('click', function () {
-            $('mcp-approve-modal').style.display = 'none';
-            $('mcp-approve-modal').hidden = true;
-            pendingApprove = null;
-        });
+        if ($('mcp-approve-cancel')) $('mcp-approve-cancel').addEventListener('click', closeMcpApprove);
+        if ($('mcp-approve-modal')) {
+            $('mcp-approve-modal').addEventListener('click', function (event) {
+                if (event.target === $('mcp-approve-modal')) closeMcpApprove();
+            });
+        }
+        if ($('privacy-modal')) {
+            $('privacy-modal').addEventListener('click', function (event) {
+                if (event.target === $('privacy-modal')) closePrivacyPanel();
+            });
+        }
+        if ($('workspace-warning-cancel')) {
+            $('workspace-warning-cancel').addEventListener('click', function () {
+                const modal = $('workspace-warning-modal');
+                if (modal && modal._cancelWorkspace) modal._cancelWorkspace();
+                else hideOverlay(modal);
+            });
+        }
+        if ($('workspace-warning-confirm')) {
+            $('workspace-warning-confirm').addEventListener('click', function () {
+                const modal = $('workspace-warning-modal');
+                if (modal && modal._cancelWorkspace) return;
+                hideOverlay(modal);
+            });
+        }
+        if ($('workspace-warning-modal')) {
+            $('workspace-warning-modal').addEventListener('click', function (event) {
+                const modal = $('workspace-warning-modal');
+                if (event.target !== modal) return;
+                if (modal._cancelWorkspace) modal._cancelWorkspace();
+                else hideOverlay(modal);
+            });
+        }
         if ($('local-model-form')) $('local-model-form').addEventListener('submit', addLocalModel);
         if ($('welcome-browse-btn')) {
             $('welcome-browse-btn').addEventListener('click', function () {
-                const btn = $('browse-workspace-btn');
-                if (btn) btn.click();
+                if (typeof openFolder === 'function') openFolder();
+                else {
+                    const btn = $('browse-workspace-btn');
+                    if (btn) btn.click();
+                }
             });
         }
         if ($('welcome-new-chat-btn')) {
             $('welcome-new-chat-btn').addEventListener('click', function () {
-                const btn = $('new-conversation-btn');
-                if (btn) btn.click();
+                if (window.createChatInWorkspace) window.createChatInWorkspace();
             });
         }
         document.addEventListener('keydown', function (event) {
             if (event.key !== 'Escape') return;
             closePrivacyPanel();
-            const approve = $('mcp-approve-modal');
-            if (approve) {
-                approve.style.display = 'none';
-                approve.hidden = true;
-            }
+            closeMcpApprove();
             const warn = $('workspace-warning-modal');
-            if (warn) {
-                warn.style.display = 'none';
-                warn.hidden = true;
-            }
+            if (warn && warn._cancelWorkspace) warn._cancelWorkspace();
+            else hideOverlay(warn);
             const connected = $('connected-confirm-modal');
             if (connected && connected._cancelConnected) connected._cancelConnected();
+            else hideOverlay(connected);
             const remote = $('remote-confirm-modal');
             if (remote && remote._cancelRemote) remote._cancelRemote();
+            else hideOverlay(remote);
         });
         decorateExistingList();
         syncMcpTransportFields();
@@ -865,13 +909,22 @@
     }
 
     async function initialize() {
+        currentMode = 'private';
+        chatEmpty = true;
+        connectedAcknowledged = false;
+        hideStartupModals();
         bind();
+        setModeUi();
         try {
             await refreshStatus();
             await populateRuntimeChoices();
         } catch (err) {
             toast(err.message || 'Privacy status unavailable', 'error');
         }
+        currentMode = currentMode === 'connected' && convId() ? 'connected' : 'private';
+        if (!convId()) currentMode = 'private';
+        setModeUi();
+        hideStartupModals();
     }
 
     root.CodeChatPrivacy = {

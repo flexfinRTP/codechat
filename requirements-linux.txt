@@ -1,0 +1,4 @@
+# Linux native window backends. Qt is bundled into the portable Linux build.
+# GTK is used at runtime when the desktop already provides WebKit2.
+PyQt6
+PyQt6-WebEngine

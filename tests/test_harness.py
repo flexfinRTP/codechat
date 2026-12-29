@@ -1,6 +1,8 @@
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from attachments import build_user_content, hydrate_attachment
 from context_budget import compact_run_messages, fit_context
@@ -393,6 +395,43 @@ class ToolAndTerminalTests(unittest.TestCase):
         self.assertEqual(store[0]["name"], "read_file")
         self.assertEqual(parsed, {"path": "templates/index.html"})
 
+        store = {}
+        full = '{"path": "templates/index.html"}'
+        _accumulate_tool_delta(store, ToolDelta(0, "call-2", FunctionDelta("read_file", full)))
+        _accumulate_tool_delta(store, ToolDelta(0, None, FunctionDelta(None, full)))
+        self.assertEqual(parse_tool_arguments(store[0]["arguments"]), {"path": "templates/index.html"})
+
+        store = {}
+        plan_fragments = [
+            ToolDelta(0, "call-3", FunctionDelta("update_plan", "{")),
+            ToolDelta(0, None, FunctionDelta(None, '"tasks":')),
+            ToolDelta(0, None, FunctionDelta(None, "[")),
+            ToolDelta(0, None, FunctionDelta(None, '{"')),
+            ToolDelta(0, None, FunctionDelta(None, "title")),
+            ToolDelta(0, None, FunctionDelta(None, '":')),
+            ToolDelta(0, None, FunctionDelta(None, ' "Identify target directory to list"')),
+            ToolDelta(0, None, FunctionDelta(None, ",")),
+            ToolDelta(0, None, FunctionDelta(None, ' "')),
+            ToolDelta(0, None, FunctionDelta(None, "status")),
+            ToolDelta(0, None, FunctionDelta(None, '":')),
+            ToolDelta(0, None, FunctionDelta(None, ' "')),
+            ToolDelta(0, None, FunctionDelta(None, "pending")),
+            ToolDelta(0, None, FunctionDelta(None, '"')),
+            ToolDelta(0, None, FunctionDelta(None, "}")),
+            ToolDelta(0, None, FunctionDelta(None, "]")),
+            ToolDelta(0, None, FunctionDelta(None, "}")),
+        ]
+        for fragment in plan_fragments:
+            _accumulate_tool_delta(store, fragment)
+        self.assertEqual(
+            store[0]["arguments"],
+            '{"tasks":[{"title": "Identify target directory to list", "status": "pending"}]}',
+        )
+        self.assertEqual(
+            parse_tool_arguments(store[0]["arguments"], "update_plan"),
+            {"tasks": [{"title": "Identify target directory to list", "status": "pending"}]},
+        )
+
     def test_destructive_detection_and_echo(self):
         self.assertTrue(is_destructive("git reset --hard HEAD"))
         self.assertFalse(is_destructive("echo harness"))
@@ -472,6 +511,133 @@ class BackgroundRunTests(unittest.TestCase):
             finish_run(second.run_id)
         self.assertIsNone(conversation_run(41))
         self.assertEqual(list_active_runs(), [])
+
+
+class PrefillAndPlanTests(unittest.TestCase):
+    def _settings(self):
+        return {
+            "model": "test",
+            "max_tokens": 32,
+            "temperature": 0,
+            "context_window": 4096,
+            "base_url": "http://127.0.0.1:9/v1",
+            "max_tool_rounds": 2,
+            "vision_mode": "off",
+        }
+
+    def test_simple_run_does_not_emit_seeded_user_text_plan(self):
+        def fake_stream(client, settings, messages, use_tools):
+            return [_Chunk("Hello there", "stop")]
+
+        run = create_run()
+        try:
+            import agent as agent_mod
+            original = agent_mod.stream_completion
+            agent_mod.stream_completion = fake_stream
+            events = list(run_agent(
+                client=None,
+                settings=self._settings(),
+                system_prompt="sys",
+                history=[],
+                user_message={"role": "user", "content": "ok so hi"},
+                runtime=None,
+                run=run,
+                stage_change=lambda *args: {},
+                read_original=lambda path: "",
+            ))
+        finally:
+            agent_mod.stream_completion = original
+            finish_run(run.run_id)
+        plan_events = [event for event in events if event.get("type") == "plan"]
+        seeded = [
+            event for event in plan_events
+            if any((task.get("title") or "") == "ok so hi" for task in (event.get("tasks") or []))
+        ]
+        self.assertEqual(seeded, [])
+        self.assertFalse(plan_events)
+
+    def test_prefill_status_from_mocked_slots(self):
+        from slot_status import model_wait_status
+
+        status = model_wait_status(
+            3,
+            False,
+            "http://127.0.0.1:9/v1",
+            slots=[{
+                "id": 1,
+                "is_processing": True,
+                "n_prompt_tokens": 5235,
+                "n_prompt_tokens_processed": 1920,
+                "n_prompt_tokens_cache": 128,
+                "next_token": [{"n_decoded": 0}],
+            }],
+        )
+        self.assertEqual(status["type"], "status")
+        self.assertEqual(status["phase"], "prefill")
+        self.assertEqual(status["message"], "Reading prompt 2048/5235")
+        self.assertEqual(status["prompt_tokens"], 5235)
+        self.assertEqual(status["prompt_processed"], 2048)
+        self.assertEqual(status["prompt_cached"], 128)
+
+        generating = model_wait_status(
+            6,
+            True,
+            slots=[{
+                "id": 1,
+                "is_processing": True,
+                "n_prompt_tokens": 5814,
+                "n_prompt_tokens_processed": 1249,
+                "n_prompt_tokens_cache": 4550,
+                "next_token": [{"n_decoded": 15}],
+            }],
+        )
+        self.assertEqual(generating["phase"], "waiting")
+        self.assertIn("quiet", generating["message"])
+        self.assertIn("prompt_tps", status)
+
+        with patch("slot_status.fetch_slots", return_value=None):
+            missing = model_wait_status(4, False, "http://127.0.0.1:9/v1")
+        self.assertEqual(missing["phase"], "prefill")
+        self.assertEqual(missing["message"], "Reading prompt (4s)")
+        self.assertNotIn("quiet", missing["message"])
+
+    def test_run_emits_prefill_status_while_waiting_for_first_token(self):
+        def fake_stream(client, settings, messages, use_tools):
+            time.sleep(1.2)
+            return [_Chunk("Hello", "stop")]
+
+        slot = {
+            "id": 0,
+            "is_processing": True,
+            "n_prompt_tokens": 5235,
+            "n_prompt_tokens_processed": 2038,
+            "n_prompt_tokens_cache": 10,
+            "next_token": [{"n_decoded": 0}],
+        }
+        run = create_run()
+        try:
+            import agent as agent_mod
+            original = agent_mod.stream_completion
+            agent_mod.stream_completion = fake_stream
+            with patch("slot_status.fetch_slots", return_value=[slot]):
+                events = list(run_agent(
+                    client=None,
+                    settings=self._settings(),
+                    system_prompt="sys",
+                    history=[],
+                    user_message={"role": "user", "content": "ok so hi"},
+                    runtime=None,
+                    run=run,
+                    stage_change=lambda *args: {},
+                    read_original=lambda path: "",
+                ))
+        finally:
+            agent_mod.stream_completion = original
+            finish_run(run.run_id)
+        prefill = [event for event in events if event.get("type") == "status" and event.get("phase") == "prefill"]
+        self.assertTrue(prefill)
+        self.assertEqual(prefill[0]["message"], "Reading prompt 2048/5235")
+        self.assertFalse(any("quiet" in str(event.get("message") or "") for event in events if event.get("type") == "status"))
 
 
 if __name__ == "__main__":

@@ -88,6 +88,9 @@ def download_wheels(
     if not req.is_file():
         raise InstallError(f"requirements.txt not found: {req}")
     runner(pip_download_command(python, wheelhouse, requirements=req), source)
+    linux_req = source / "requirements-linux.txt"
+    if sys.platform.startswith("linux") and linux_req.is_file():
+        runner(pip_download_command(python, wheelhouse, requirements=linux_req), source)
     connected = source / "requirements-connected.txt"
     if not local_only:
         if not connected.is_file():

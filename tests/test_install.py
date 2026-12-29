@@ -341,6 +341,10 @@ class DesktopHardeningTests(unittest.TestCase):
             "static/token.js",
             "trafilatura",
             "mcp",
+            "desktop",
+            "codechat_app",
+            "picker",
+            "slot_status",
         ):
             self.assertIn(name, spec)
 

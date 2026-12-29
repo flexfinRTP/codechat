@@ -1,7 +1,7 @@
 // ─── DOM Elements ────────────────────────────────────────────────────────────
 const sidebar = document.getElementById('sidebar');
 const toggleSidebarBtn = document.getElementById('toggle-sidebar');
-const newConversationBtn = document.getElementById('new-conversation-btn');
+const newWorkspaceBtn = document.getElementById('new-workspace-btn');
 const conversationList = document.getElementById('conversation-list');
 const currentConversationIdInput = document.getElementById('current-conversation-id');
 const processingOverlay = document.getElementById('processing-overlay');
@@ -51,8 +51,17 @@ const fileViewerCopy = document.getElementById('file-viewer-copy');
 
 let currentWorkspacePath = '';
 let currentBrowsePath = '';
+let currentBrowseParent = '';
 let currentFileTreePath = '';
+let currentFileTreeParent = '';
 let currentViewerFilePath = '';
+let stagedNativeAttachments = [];
+let workspaceSwitchSeq = 0;
+let conversationLoadSeq = 0;
+let browseSelectOpensFolder = false;
+let workspaceStateLoaded = false;
+let recentsMigrated = false;
+let workspaceState = { last_workspace: '', recents: [], closed: [], exists: {} };
 
 // ─── Marked Configuration ────────────────────────────────────────────────────
 if (typeof marked !== 'undefined') {
@@ -151,87 +160,297 @@ function initializeSidebarTabs() {
 }
 
 // ─── Workspace Management ────────────────────────────────────────────────────
-function setWorkspace(path) {
-    currentWorkspacePath = path;
-    currentFileTreePath = path;
-    workspacePathInput.value = path;
-    localStorage.setItem('lastWorkspace', path);
+function pathIsInside(child, parent) {
+    if (!child || !parent) return false;
+    const left = String(child).replace(/[/\\]+$/, '');
+    const right = String(parent).replace(/[/\\]+$/, '');
+    if (left === right) return true;
+    return left.startsWith(right + '\\') || left.startsWith(right + '/');
+}
 
-    if (path) {
-        clearWorkspaceBtn.style.display = '';
-        const folderName = path.split(/[/\\]/).filter(Boolean).pop();
-        workspaceBadge.textContent = `📁 ${folderName}`;
-        workspaceBadge.title = path;
-        workspaceBadge.style.display = '';
-    } else {
-        clearWorkspaceBtn.style.display = 'none';
-        workspaceBadge.style.display = 'none';
-        fileTree.innerHTML = '<div class="file-tree-empty"><i class="fas fa-folder-open"></i><p>Select a workspace to browse files</p></div>';
+function parentFolder(path) {
+    const raw = String(path || '').replace(/[/\\]+$/, '');
+    if (!raw) return '';
+    const cut = Math.max(raw.lastIndexOf('\\'), raw.lastIndexOf('/'));
+    if (cut <= 0) return raw.startsWith('/') ? '/' : '';
+    if (cut === 2 && raw[1] === ':') return raw.slice(0, 2) + '\\';
+    return raw.slice(0, cut);
+}
+
+function folderDisplayName(path) {
+    if (!path) return '';
+    return String(path).split(/[/\\]/).filter(Boolean).pop() || String(path);
+}
+
+function applyWorkspaceChrome(path) {
+    const next = path || '';
+    currentWorkspacePath = next;
+    currentFileTreePath = next;
+    currentFileTreeParent = next ? parentFolder(next) : '';
+    if (workspacePathInput) {
+        workspacePathInput.value = folderDisplayName(next);
+        workspacePathInput.title = next;
     }
+    if (next) {
+        if (clearWorkspaceBtn) clearWorkspaceBtn.style.display = '';
+        if (workspaceBadge) {
+            workspaceBadge.textContent = folderDisplayName(next);
+            workspaceBadge.title = next;
+            workspaceBadge.style.display = '';
+        }
+        localStorage.setItem('lastWorkspace', next);
+    } else {
+        if (clearWorkspaceBtn) clearWorkspaceBtn.style.display = 'none';
+        if (workspaceBadge) workspaceBadge.style.display = 'none';
+        localStorage.removeItem('lastWorkspace');
+        if (fileTree) {
+            fileTree.innerHTML = '<div class="file-tree-empty"><i class="fas fa-folder-open"></i><p>Select a workspace to browse files</p></div>';
+        }
+    }
+}
 
-    const convId = currentConversationIdInput.value;
-    if (path) {
-        const body = { workspace_path: path };
-        if (convId) body.conversation_id = convId;
-        fetch('/set-workspace', {
+function openSettingsForSourceError(message) {
+    showToast(message || 'Path is outside the allowed source folders', 'error');
+    if (/source folder/i.test(message || '')) {
+        const settingsBtn = document.getElementById('open-settings');
+        if (settingsBtn) settingsBtn.click();
+    }
+}
+
+function applyWorkspaceState(state) {
+    if (!state || typeof state !== 'object') return;
+    workspaceState = {
+        last_workspace: state.last_workspace || '',
+        recents: Array.isArray(state.recents) ? state.recents : [],
+        closed: Array.isArray(state.closed) ? state.closed : [],
+        exists: state.exists && typeof state.exists === 'object' ? state.exists : {}
+    };
+    workspaceStateLoaded = true;
+    localStorage.setItem(SIDEBAR_PROJECTS_KEY, JSON.stringify(workspaceState.recents));
+    if (workspaceState.last_workspace) localStorage.setItem('lastWorkspace', workspaceState.last_workspace);
+    else localStorage.removeItem('lastWorkspace');
+}
+
+async function loadWorkspaceState() {
+    const local = readJsonList('codechat.sidebarProjects');
+    try {
+        const resp = await fetch('/workspace-recents');
+        const data = await resp.json().catch(() => ({}));
+        if (resp.ok) applyWorkspaceState(data);
+        if (resp.ok && !recentsMigrated && !(workspaceState.recents || []).length && local.length) {
+            recentsMigrated = true;
+            for (let i = local.length - 1; i >= 0; i -= 1) {
+                await persistWorkspaceAction('remember', local[i]);
+            }
+        } else if (resp.ok) {
+            recentsMigrated = true;
+        }
+    } catch (err) {
+        console.error('Could not load workspace recents:', err);
+    }
+    return workspaceState;
+}
+
+async function persistWorkspaceAction(action, path) {
+    try {
+        const resp = await fetch('/workspace-recents', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action: action, path: path || '' })
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (resp.ok) applyWorkspaceState(data);
+        return resp.ok;
+    } catch (err) {
+        return false;
+    }
+}
+
+function folderIsClosed(path) {
+    const key = workspaceKey(path);
+    return Boolean(key) && (workspaceState.closed || []).includes(key);
+}
+
+function folderExistsKnown(path) {
+    const key = workspaceKey(path);
+    if (!key) return false;
+    if (!workspaceStateLoaded) return true;
+    if (Object.prototype.hasOwnProperty.call(workspaceState.exists || {}, key)) {
+        return Boolean(workspaceState.exists[key]);
+    }
+    return (workspaceState.recents || []).some(item => workspaceKey(item) === key);
+}
+
+async function setWorkspace(path, bindConversation = false, expectedSeq = null) {
+    const seq = expectedSeq == null ? ++workspaceSwitchSeq : expectedSeq;
+    if (expectedSeq == null) conversationLoadSeq = seq;
+    const next = path || '';
+    const body = { workspace_path: next };
+    if (bindConversation && currentConversationIdInput.value) {
+        body.conversation_id = currentConversationIdInput.value;
+    }
+    try {
+        const resp = await fetch('/set-workspace', {
             method: 'POST',
             headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
             body: new URLSearchParams(body)
-        }).then((resp) => {
-            if (resp.ok && currentWorkspacePath === path) loadFileTree(path);
         });
-        return;
+        const data = await resp.json().catch(() => ({}));
+        if (seq !== workspaceSwitchSeq) return false;
+        if (!resp.ok) {
+            if (resp.status === 404 && next) {
+                applyWorkspaceChrome('');
+            }
+            if (resp.status === 403 || /source folder/i.test(data.error || '')) {
+                openSettingsForSourceError(data.error || 'Path is outside the allowed source folders');
+            } else {
+                showToast(data.error || 'Could not set workspace', 'error');
+            }
+            await loadWorkspaceState();
+            groupConversationList();
+            return false;
+        }
+        const resolved = data.workspace_path || '';
+        applyWorkspaceChrome(resolved);
+        await loadWorkspaceState();
+        if (seq !== workspaceSwitchSeq) return false;
+        if (resolved) {
+            setRepoCollapsed(resolved, false);
+            rememberSidebarProject(resolved);
+        }
+        groupConversationList();
+        if (resolved) loadFileTree(resolved);
+        return true;
+    } catch (err) {
+        if (seq !== workspaceSwitchSeq) return false;
+        showToast(err.message || 'Could not set workspace', 'error');
+        return false;
     }
 }
 
-function initializeWorkspace() {
-    const lastWorkspace = localStorage.getItem('lastWorkspace');
-    if (lastWorkspace) {
-        setWorkspace(lastWorkspace);
+function showUnsavedChat() {
+    currentConversationIdInput.value = '';
+    const container = getConversationContainer();
+    container.replaceChildren();
+    if (codeForm) codeForm.reset();
+    if (window.CodeChatAttachments) CodeChatAttachments.clear();
+    else if (fileNameSpan) fileNameSpan.textContent = 'Attach File';
+    updateTokenCounters({ total_input_tokens: 0, total_output_tokens: 0, total_tokens: 0 });
+    if (window.CodeChatHarness) {
+        CodeChatHarness.showPendingChanges([]);
+        CodeChatHarness.showCheckpoints([]);
+        if (CodeChatHarness.showSessionPlan) CodeChatHarness.showSessionPlan([]);
+        if (CodeChatHarness.onConversationShown) CodeChatHarness.onConversationShown('');
     }
+    if (window.CodeChatPrivacy) CodeChatPrivacy.resetForWelcome();
+}
 
-    browseWorkspaceBtn.addEventListener('click', () => openBrowseModal());
+async function activateOpenedFolder(path, seq) {
+    const ok = await setWorkspace(path, false, seq);
+    if (!ok || seq !== workspaceSwitchSeq) return false;
+    showUnsavedChat();
+    showToast(`Opened ${folderDisplayName(path)}`, 'success');
+    return true;
+}
+
+async function initializeWorkspace() {
+    browseWorkspaceBtn.addEventListener('click', () => openFolder());
     clearWorkspaceBtn.addEventListener('click', () => setWorkspace(''));
+    await loadWorkspaceState();
+    const lastWorkspace = workspaceState.last_workspace || '';
+    if (lastWorkspace) {
+        await setWorkspace(lastWorkspace, false);
+    } else {
+        applyWorkspaceChrome('');
+        groupConversationList();
+    }
+}
+
+async function openFolder() {
+    try {
+        const resp = await fetch('/pick-folder', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                purpose: 'workspace',
+                initial: currentWorkspacePath || workspaceState.last_workspace || ''
+            })
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (data.cancelled) return;
+        if (resp.ok && data.path) {
+            const seq = ++workspaceSwitchSeq;
+            conversationLoadSeq = seq;
+            await activateOpenedFolder(data.path, seq);
+            return;
+        }
+        if (resp.status === 503) {
+            browseSelectOpensFolder = true;
+            await openBrowseModal(currentWorkspacePath || '');
+            return;
+        }
+        openSettingsForSourceError(data.error || 'Could not open the folder picker');
+    } catch (err) {
+        showToast(err.message || 'Could not open the folder picker', 'error');
+    }
+}
+
+async function chooseWorkspaceFolder() {
+    return openFolder();
 }
 
 // ─── Browse Modal (Folder Picker) ────────────────────────────────────────────
+async function showBrowseRoots() {
+    currentBrowsePath = '';
+    currentBrowseParent = '';
+    modalPathInput.value = '';
+    try {
+        const resp = await fetch('/drives');
+        const data = await resp.json();
+        modalDrives.style.display = 'flex';
+        modalDrives.innerHTML = '';
+        (data.drives || []).forEach(drive => {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'drive-btn';
+            const icon = document.createElement('i');
+            icon.className = 'fas fa-hdd';
+            const driveLabel = document.createElement('span');
+            driveLabel.textContent = drive.label || drive.path || '';
+            btn.appendChild(icon);
+            btn.appendChild(driveLabel);
+            if (drive.free_gb !== undefined) {
+                const free = document.createElement('small');
+                free.textContent = `${drive.free_gb}GB free`;
+                btn.appendChild(free);
+            }
+            btn.addEventListener('click', () => {
+                modalDrives.style.display = 'none';
+                browseModalPath(drive.path);
+            });
+            modalDrives.appendChild(btn);
+        });
+        modalFileList.innerHTML = '<div class="browse-empty">Choose a starting folder</div>';
+    } catch (e) {
+        showToast('Could not list folders', 'error');
+    }
+}
+
 async function openBrowseModal(startPath = '') {
     browseModal.style.display = 'flex';
+    browseModal.hidden = false;
 
     if (!startPath) {
-        startPath = currentWorkspacePath || '';
+        startPath = currentWorkspacePath || workspaceState.last_workspace || '';
     }
 
     if (!startPath) {
-        try {
-            const resp = await fetch('/drives');
-            const data = await resp.json();
-            modalDrives.style.display = 'flex';
-            modalDrives.innerHTML = '';
-            data.drives.forEach(drive => {
-                const btn = document.createElement('button');
-                btn.className = 'drive-btn';
-                const driveLabel = document.createElement('span');
-                driveLabel.textContent = drive.label || '';
-                btn.innerHTML = '<i class="fas fa-hdd"></i> ';
-                btn.appendChild(driveLabel);
-                if (drive.free_gb !== undefined) {
-                    btn.innerHTML += `<small>${drive.free_gb}GB free</small>`;
-                }
-                btn.addEventListener('click', () => {
-                    modalDrives.style.display = 'none';
-                    browseModalPath(drive.path);
-                });
-                modalDrives.appendChild(btn);
-            });
-            modalFileList.innerHTML = '<div class="browse-empty">Select a drive to browse</div>';
-        } catch (e) {
-            console.error('Failed to load drives:', e);
-        }
-    } else {
-        modalDrives.style.display = 'none';
-        browseModalPath(startPath);
+        await showBrowseRoots();
+        return;
     }
+    modalDrives.style.display = 'none';
+    const opened = await browseModalPath(startPath);
+    if (!opened) await showBrowseRoots();
 }
 
 async function browseModalPath(dirPath) {
@@ -240,11 +459,13 @@ async function browseModalPath(dirPath) {
         const data = await resp.json();
         if (data.error) {
             showToast(data.error, 'error');
-            return;
+            return false;
         }
 
         currentBrowsePath = data.path;
+        currentBrowseParent = data.parent || '';
         modalPathInput.value = data.path;
+        modalDrives.style.display = 'none';
         modalFileList.innerHTML = '';
 
         if (data.parent) {
@@ -253,9 +474,15 @@ async function browseModalPath(dirPath) {
             parentItem.innerHTML = '<i class="fas fa-arrow-up"></i> <span>..</span>';
             parentItem.addEventListener('click', () => browseModalPath(data.parent));
             modalFileList.appendChild(parentItem);
+        } else {
+            const rootsItem = document.createElement('div');
+            rootsItem.className = 'browse-item browse-dir';
+            rootsItem.innerHTML = '<i class="fas fa-hdd"></i> <span>Starting folders</span>';
+            rootsItem.addEventListener('click', () => showBrowseRoots());
+            modalFileList.appendChild(rootsItem);
         }
 
-        data.items.forEach(item => {
+        (data.items || []).forEach(item => {
             if (!item.is_dir) return;
             const el = document.createElement('div');
             el.className = 'browse-item browse-dir';
@@ -267,44 +494,55 @@ async function browseModalPath(dirPath) {
             modalFileList.appendChild(el);
         });
 
-        if (modalFileList.children.length <= (data.parent ? 1 : 0)) {
+        if (modalFileList.children.length <= 1) {
             const empty = document.createElement('div');
             empty.className = 'browse-empty';
             empty.textContent = 'No subdirectories';
             modalFileList.appendChild(empty);
         }
+        return true;
     } catch (e) {
         showToast('Failed to browse directory', 'error');
+        return false;
     }
 }
 
 function initializeBrowseModal() {
     document.querySelectorAll('.modal-close-btn').forEach(btn => {
         btn.addEventListener('click', () => {
-            btn.closest('.modal-overlay').style.display = 'none';
+            const overlay = btn.closest('.modal-overlay');
+            if (!overlay) return;
+            overlay.style.display = 'none';
+            if (overlay.hasAttribute('hidden') || overlay.id === 'privacy-modal') overlay.hidden = true;
         });
     });
 
     modalCancelBtn.addEventListener('click', () => {
+        browseSelectOpensFolder = false;
         browseModal.style.display = 'none';
     });
 
-    modalSelectBtn.addEventListener('click', () => {
-        if (currentBrowsePath) {
-            setWorkspace(currentBrowsePath);
-            browseModal.style.display = 'none';
-            showToast(`Workspace set: ${currentBrowsePath.split(/[/\\]/).pop()}`, 'success');
+    modalSelectBtn.addEventListener('click', async () => {
+        if (!currentBrowsePath) {
+            showToast('Choose a folder first', 'warning');
+            return;
         }
+        browseModal.style.display = 'none';
+        if (browseSelectOpensFolder) {
+            browseSelectOpensFolder = false;
+            const seq = ++workspaceSwitchSeq;
+            conversationLoadSeq = seq;
+            await activateOpenedFolder(currentBrowsePath, seq);
+            return;
+        }
+        const ok = await setWorkspace(currentBrowsePath, false);
+        if (!ok) return;
+        showToast(`Opened ${folderDisplayName(currentBrowsePath)}`, 'success');
     });
 
     modalUpBtn.addEventListener('click', () => {
-        if (currentBrowsePath) {
-            const parts = currentBrowsePath.replace(/[/\\]$/, '').split(/[/\\]/);
-            if (parts.length > 1) {
-                parts.pop();
-                browseModalPath(parts.join('\\') || parts.join('/'));
-            }
-        }
+        if (currentBrowseParent) browseModalPath(currentBrowseParent);
+        else showBrowseRoots();
     });
 
     modalGoBtn.addEventListener('click', () => {
@@ -321,7 +559,10 @@ function initializeBrowseModal() {
     });
 
     browseModal.addEventListener('click', (e) => {
-        if (e.target === browseModal) browseModal.style.display = 'none';
+        if (e.target === browseModal) {
+            browseSelectOpensFolder = false;
+            browseModal.style.display = 'none';
+        }
     });
 }
 
@@ -338,11 +579,13 @@ async function loadFileTree(dirPath) {
             return;
         }
 
+        currentFileTreePath = data.path || dirPath;
+        currentFileTreeParent = data.parent || '';
         const relativePath = currentWorkspacePath
-            ? dirPath.replace(currentWorkspacePath, '').replace(/^[/\\]/, '') || '/'
-            : dirPath;
+            ? currentFileTreePath.replace(currentWorkspacePath, '').replace(/^[/\\]/, '') || '/'
+            : currentFileTreePath;
         fileBreadcrumb.textContent = relativePath;
-        fileBreadcrumb.title = dirPath;
+        fileBreadcrumb.title = currentFileTreePath;
 
         fileTree.innerHTML = '';
 
@@ -421,13 +664,10 @@ function formatFileSize(bytes) {
 
 function initializeFileTree() {
     fileTreeUp.addEventListener('click', () => {
-        if (currentFileTreePath && currentFileTreePath !== currentWorkspacePath) {
-            const parts = currentFileTreePath.replace(/[/\\]$/, '').split(/[/\\]/);
-            parts.pop();
-            const parent = parts.join('\\') || parts.join('/');
-            if (parent && parent.length >= (currentWorkspacePath || '').length) {
-                loadFileTree(parent);
-            }
+        if (!currentFileTreePath || currentFileTreePath === currentWorkspacePath) return;
+        const parent = currentFileTreeParent || parentFolder(currentFileTreePath);
+        if (parent && pathIsInside(parent, currentWorkspacePath)) {
+            loadFileTree(parent);
         }
     });
 }
@@ -990,9 +1230,35 @@ function showConfirmDialog(title, message, onConfirm) {
 // ─── Conversation Handlers ───────────────────────────────────────────────────
 function initializeConversationHandlers() {
     conversationList.addEventListener('click', handleConversationClick);
+    groupConversationList();
 }
 
 async function handleConversationClick(event) {
+    const removeBtn = event.target.closest('.repo-remove');
+    if (removeBtn) {
+        event.preventDefault();
+        event.stopPropagation();
+        const group = removeBtn.closest('.repo-group');
+        await removeSidebarWorkspace(group ? (group.dataset.workspace || '') : '');
+        return;
+    }
+    const newChatBtn = event.target.closest('.repo-new-chat');
+    if (newChatBtn) {
+        event.preventDefault();
+        event.stopPropagation();
+        const group = newChatBtn.closest('.repo-group');
+        await createChatInWorkspace(group ? (group.dataset.workspace || '') : '');
+        return;
+    }
+    const repoHeader = event.target.closest('.repo-header');
+    if (repoHeader) {
+        const group = repoHeader.closest('.repo-group');
+        if (!group) return;
+        const collapsed = group.classList.toggle('collapsed');
+        repoHeader.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+        setRepoCollapsed(group.dataset.workspace || group.dataset.groupKey || '', collapsed);
+        return;
+    }
     const item = event.target.closest('.conversation-item');
     if (!item) return;
 
@@ -1002,9 +1268,6 @@ async function handleConversationClick(event) {
         handleConversationDelete(item);
     } else {
         await loadConversation(item.dataset.convId);
-        if (item.dataset.workspace) {
-            setWorkspace(item.dataset.workspace);
-        }
     }
 }
 
@@ -1057,6 +1320,7 @@ function handleConversationDelete(item) {
                         CodeChatHarness.stopConversationRun(item.dataset.convId);
                     }
                     item.remove();
+                    groupConversationList();
                     if (currentConversationIdInput.value === item.dataset.convId) {
                         currentConversationIdInput.value = '';
                         showWelcomeScreen();
@@ -1086,9 +1350,12 @@ function detectLanguage(filePath) {
 }
 
 async function loadConversation(conversationId) {
+    const seq = ++conversationLoadSeq;
+    workspaceSwitchSeq = seq;
     try {
         const resp = await fetch(`/load-conversation/${conversationId}`);
         const data = await resp.json();
+        if (seq !== conversationLoadSeq) return;
 
         currentConversationIdInput.value = conversationId;
         if (window.CodeChatPrivacy) CodeChatPrivacy.applyConversation(data);
@@ -1107,8 +1374,12 @@ async function loadConversation(conversationId) {
             });
         }
 
-        if (data.workspace_path) {
-            setWorkspace(data.workspace_path);
+        const chatWorkspace = data.workspace_path || '';
+        const switched = await setWorkspace(chatWorkspace, false, seq);
+        if (seq !== conversationLoadSeq) return;
+        if (chatWorkspace && !switched) {
+            await setWorkspace('', false, seq);
+            if (seq !== conversationLoadSeq) return;
         }
 
         if (window.CodeChatHarness) {
@@ -1122,6 +1393,7 @@ async function loadConversation(conversationId) {
             if (last && last.role === 'user' && !stillRunning) {
                 const again = await fetch(`/load-conversation/${conversationId}`);
                 const fresh = await again.json();
+                if (seq !== conversationLoadSeq) return;
                 if ((fresh.messages || []).length > (data.messages || []).length) {
                     container.innerHTML = '';
                     fresh.messages.forEach(message => {
@@ -1154,7 +1426,9 @@ async function handleFormSubmit(event) {
     event.preventDefault();
     const formData = new FormData(event.target);
     const prompt = formData.get('prompt') || '';
-    const attached = fileInput.files && fileInput.files.length;
+    const attached = (window.CodeChatAttachments && CodeChatAttachments.count)
+        ? CodeChatAttachments.count()
+        : (fileInput.files && fileInput.files.length);
     if (!prompt.trim() && !attached) return;
 
     processingOverlay.classList.add('active');
@@ -1180,7 +1454,7 @@ async function handleFormSubmit(event) {
             const data = await resp.json();
             currentConversationIdInput.value = data.conversation_id;
             const newItem = createConversationListItem(data);
-            conversationList.insertBefore(newItem, conversationList.firstChild);
+            insertConversationListItem(newItem);
 
             const container = getConversationContainer();
             const welcome = container.querySelector('.welcome-screen');
@@ -1188,6 +1462,7 @@ async function handleFormSubmit(event) {
         }
 
         formData.set('conversation_id', currentConversationIdInput.value);
+        if (window.CodeChatAttachments) CodeChatAttachments.appendTo(formData);
         if (window.CodeChatPrivacy) {
             await CodeChatPrivacy.persistModeIfNeeded();
             CodeChatPrivacy.appendConnectedConfirm(formData);
@@ -1221,7 +1496,8 @@ async function handleFormSubmit(event) {
 
         updateTokenCounters(data.total_tokens);
         event.target.reset();
-        fileNameSpan.textContent = 'Attach File';
+        if (window.CodeChatAttachments) CodeChatAttachments.clear();
+        else fileNameSpan.textContent = 'Attach File';
         container.scrollTop = container.scrollHeight;
     } catch (e) {
         console.error('Error:', e);
@@ -1250,6 +1526,288 @@ function generateConversationName(prompt) {
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
+const SIDEBAR_PROJECTS_KEY = 'codechat.sidebarProjects';
+const SIDEBAR_COLLAPSED_KEY = 'codechat.collapsedRepos';
+
+function workspaceKey(path) {
+    const raw = String(path || '').trim();
+    if (!raw) return '';
+    const windowsPath = /^[a-zA-Z]:[\\/]/.test(raw) || raw.includes('\\');
+    let normalized = raw.replace(/[\\/]+$/, '');
+    if (windowsPath) normalized = normalized.replace(/\//g, '\\').toLowerCase();
+    return normalized;
+}
+
+function workspaceLabel(path) {
+    if (!path) return 'No workspace';
+    return String(path).split(/[/\\]/).filter(Boolean).pop() || path;
+}
+
+function readJsonList(key) {
+    try {
+        const parsed = JSON.parse(localStorage.getItem(key) || '[]');
+        return Array.isArray(parsed) ? parsed : [];
+    } catch (err) {
+        return [];
+    }
+}
+
+function rememberSidebarProject(path) {
+    const key = workspaceKey(path);
+    if (!key) return;
+    const projects = (workspaceState.recents || []).filter(item => workspaceKey(item) !== key);
+    projects.unshift(String(path));
+    workspaceState.recents = projects.slice(0, 80);
+    workspaceState.closed = (workspaceState.closed || []).filter(item => item !== key);
+    localStorage.setItem(SIDEBAR_PROJECTS_KEY, JSON.stringify(workspaceState.recents));
+}
+
+function setRepoCollapsed(path, collapsed) {
+    const key = workspaceKey(path) || '__none__';
+    const collapsedKeys = new Set(readJsonList(SIDEBAR_COLLAPSED_KEY));
+    if (collapsed) collapsedKeys.add(key);
+    else collapsedKeys.delete(key);
+    localStorage.setItem(SIDEBAR_COLLAPSED_KEY, JSON.stringify(Array.from(collapsedKeys)));
+}
+
+function repoIsCollapsed(path) {
+    const key = workspaceKey(path) || '__none__';
+    return readJsonList(SIDEBAR_COLLAPSED_KEY).includes(key);
+}
+
+const REPO_FOLDER_COLORS = [
+    { light: '#1E88E5', dark: '#64B5F6' },
+    { light: '#00897B', dark: '#4DB6AC' },
+    { light: '#43A047', dark: '#81C784' },
+    { light: '#FB8C00', dark: '#FFB74D' },
+    { light: '#8E24AA', dark: '#CE93D8' },
+    { light: '#E53935', dark: '#EF9A9A' },
+    { light: '#3949AB', dark: '#9FA8DA' },
+    { light: '#6D4C41', dark: '#BCAAA4' },
+    { light: '#00ACC1', dark: '#4DD0E1' },
+    { light: '#C0A000', dark: '#DCE775' },
+    { light: '#D81B60', dark: '#F48FB1' },
+    { light: '#5E35B1', dark: '#B39DDB' }
+];
+
+function repoFolderPalette(key) {
+    const text = String(key || '');
+    let hash = 0;
+    for (let i = 0; i < text.length; i += 1) hash = ((hash << 5) - hash + text.charCodeAt(i)) | 0;
+    return REPO_FOLDER_COLORS[Math.abs(hash) % REPO_FOLDER_COLORS.length];
+}
+
+function createRepoGroup(path, chats, options = {}) {
+    const missing = Boolean(options.missing);
+    const group = document.createElement('div');
+    group.className = 'repo-group';
+    group.dataset.workspace = missing ? '' : (path || '');
+    group.dataset.groupKey = missing ? '__missing__' : (workspaceKey(path) || '__none__');
+    const palette = repoFolderPalette(group.dataset.groupKey);
+    group.style.setProperty('--repo-folder-light', palette.light);
+    group.style.setProperty('--repo-folder-dark', palette.dark);
+    if (!missing && workspaceKey(path) && workspaceKey(path) === workspaceKey(currentWorkspacePath)) {
+        group.classList.add('active');
+    }
+    const collapseKey = missing ? '__missing__' : path;
+    const collapsed = repoIsCollapsed(collapseKey);
+    if (collapsed) group.classList.add('collapsed');
+
+    const header = document.createElement('div');
+    header.className = 'repo-header';
+    header.setAttribute('role', 'button');
+    header.tabIndex = 0;
+    header.title = missing ? 'Chats whose folder is no longer available' : (path || 'Chats without a workspace');
+    header.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+
+    const chevron = document.createElement('i');
+    chevron.className = 'fas fa-chevron-down repo-chevron';
+    const folder = document.createElement('i');
+    folder.className = missing ? 'fas fa-folder-minus' : (path ? 'fas fa-folder' : 'fas fa-comments');
+    const name = document.createElement('span');
+    name.className = 'repo-name';
+    name.textContent = missing ? 'Missing folders' : workspaceLabel(path);
+    const count = document.createElement('span');
+    count.className = 'repo-count';
+    count.textContent = String(chats.length);
+    const addBtn = document.createElement('button');
+    addBtn.type = 'button';
+    addBtn.className = 'icon-btn small repo-new-chat';
+    addBtn.title = path && !missing ? 'New chat in this workspace' : 'New chat';
+    addBtn.setAttribute('aria-label', addBtn.title);
+    addBtn.innerHTML = '<i class="fas fa-plus"></i>';
+
+    header.appendChild(chevron);
+    header.appendChild(folder);
+    header.appendChild(name);
+    header.appendChild(count);
+    if (!missing) header.appendChild(addBtn);
+    if (path && !missing) {
+        const removeBtn = document.createElement('button');
+        removeBtn.type = 'button';
+        removeBtn.className = 'icon-btn small repo-remove';
+        removeBtn.title = 'Remove from sidebar';
+        removeBtn.setAttribute('aria-label', 'Remove from sidebar');
+        removeBtn.innerHTML = '<i class="fas fa-times"></i>';
+        header.appendChild(removeBtn);
+    }
+
+    const list = document.createElement('div');
+    list.className = 'repo-chats';
+    chats.forEach(item => list.appendChild(item));
+    if (!chats.length) {
+        const empty = document.createElement('div');
+        empty.className = 'repo-empty';
+        empty.textContent = 'No chats yet';
+        list.appendChild(empty);
+    }
+
+    group.appendChild(header);
+    group.appendChild(list);
+    return group;
+}
+
+function groupConversationList() {
+    if (!conversationList) return;
+    const items = Array.from(conversationList.querySelectorAll('.conversation-item'));
+    const groups = new Map();
+
+    function ensureGroup(path, missing = false) {
+        const key = missing ? '__missing__' : (workspaceKey(path) || '__none__');
+        if (!groups.has(key)) {
+            groups.set(key, { path: missing ? '' : (path || ''), chats: [], missing: missing });
+        } else if (path && !missing && !groups.get(key).path) {
+            groups.get(key).path = path;
+        }
+        return groups.get(key);
+    }
+
+    items.forEach(item => {
+        const path = item.dataset.workspace || '';
+        if (!path) {
+            ensureGroup('').chats.push(item);
+            return;
+        }
+        if (!folderExistsKnown(path)) {
+            ensureGroup('', true).chats.push(item);
+            return;
+        }
+        if (folderIsClosed(path) && workspaceKey(path) !== workspaceKey(currentWorkspacePath)) {
+            return;
+        }
+        ensureGroup(path).chats.push(item);
+    });
+
+    (workspaceState.recents || []).forEach(path => {
+        if (folderExistsKnown(path) && !folderIsClosed(path)) ensureGroup(path);
+    });
+    if (currentWorkspacePath && folderExistsKnown(currentWorkspacePath)) {
+        ensureGroup(currentWorkspacePath);
+    }
+
+    const orderedKeys = [];
+    if (currentWorkspacePath) {
+        const currentKey = workspaceKey(currentWorkspacePath);
+        if (currentKey && groups.has(currentKey)) orderedKeys.push(currentKey);
+    }
+    (workspaceState.recents || []).forEach(path => {
+        const key = workspaceKey(path);
+        if (key && groups.has(key) && !orderedKeys.includes(key)) orderedKeys.push(key);
+    });
+    groups.forEach((group, key) => {
+        if (key !== '__none__' && key !== '__missing__' && !orderedKeys.includes(key)) {
+            orderedKeys.push(key);
+        }
+    });
+    const missing = groups.get('__missing__');
+    if (missing && missing.chats.length) orderedKeys.push('__missing__');
+    const none = groups.get('__none__');
+    if (none && none.chats.length) orderedKeys.push('__none__');
+
+    conversationList.replaceChildren();
+    orderedKeys.forEach(key => {
+        const group = groups.get(key);
+        conversationList.appendChild(createRepoGroup(group.path, group.chats, { missing: group.missing }));
+    });
+}
+
+function insertConversationListItem(item) {
+    if (!item) return;
+    const path = item.dataset.workspace || '';
+    if (path) rememberSidebarProject(path);
+    setRepoCollapsed(path, false);
+    conversationList.insertBefore(item, conversationList.firstChild);
+    groupConversationList();
+    const key = workspaceKey(path);
+    const group = Array.from(conversationList.querySelectorAll('.repo-group')).find(node => workspaceKey(node.dataset.workspace) === key);
+    if (group) conversationList.insertBefore(group, conversationList.firstChild);
+}
+
+async function addSidebarWorkspace() {
+    return openFolder();
+}
+
+async function removeSidebarWorkspace(path) {
+    if (!path) return;
+    const wasActive = workspaceKey(path) === workspaceKey(currentWorkspacePath);
+    const ok = await persistWorkspaceAction('remove', path);
+    if (!ok) {
+        showToast('Could not remove folder from sidebar', 'error');
+        return;
+    }
+    if (wasActive) {
+        currentConversationIdInput.value = '';
+        await setWorkspace('', false);
+        showWelcomeScreen();
+    } else {
+        groupConversationList();
+    }
+}
+
+async function createChatInWorkspace(workspacePath) {
+    const path = workspacePath === undefined ? (currentWorkspacePath || '') : (workspacePath || '');
+    const seq = ++workspaceSwitchSeq;
+    conversationLoadSeq = seq;
+    try {
+        if (path) {
+            const ok = await setWorkspace(path, false, seq);
+            if (!ok || seq !== workspaceSwitchSeq) return;
+        }
+        const body = new URLSearchParams({ name: 'New Chat' });
+        if (path) body.append('workspace_path', path);
+        if (window.CodeChatPrivacy) {
+            await CodeChatPrivacy.persistModeIfNeeded();
+            body.append('mode', CodeChatPrivacy.selectedMode());
+            CodeChatPrivacy.appendConnectedConfirm(body);
+        }
+        const resp = await fetch('/new-conversation', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body
+        });
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.error || 'Failed to create conversation');
+        currentConversationIdInput.value = data.conversation_id;
+        if (window.CodeChatPrivacy) CodeChatPrivacy.applyConversation({ mode: data.mode, messages: [] });
+        getConversationContainer().innerHTML = '';
+        codeForm.reset();
+        if (window.CodeChatAttachments) CodeChatAttachments.clear();
+        else fileNameSpan.textContent = 'Attach File';
+        updateTokenCounters({ total_input_tokens: 0, total_output_tokens: 0, total_tokens: 0 });
+        insertConversationListItem(createConversationListItem(data));
+        if (window.CodeChatHarness) {
+            CodeChatHarness.showPendingChanges([]);
+            CodeChatHarness.showCheckpoints([]);
+            if (CodeChatHarness.onConversationShown) CodeChatHarness.onConversationShown(data.conversation_id);
+        }
+    } catch (e) {
+        console.error('Error creating conversation:', e);
+        showToast(e.message || 'Failed to create conversation', 'error');
+    }
+}
+
+window.createChatInWorkspace = createChatInWorkspace;
+
 function createConversationListItem(data) {
     const item = document.createElement('div');
     item.className = 'conversation-item';
@@ -1315,13 +1873,13 @@ function showWelcomeScreen() {
     const browseBtn = document.createElement('button');
     browseBtn.type = 'button';
     browseBtn.className = 'primary-btn';
-    browseBtn.innerHTML = '<i class="fas fa-folder-open"></i> Select Workspace';
-    browseBtn.addEventListener('click', () => browseWorkspaceBtn.click());
+    browseBtn.innerHTML = '<i class="fas fa-folder-open"></i> Open Folder';
+    browseBtn.addEventListener('click', () => openFolder());
     const newBtn = document.createElement('button');
     newBtn.type = 'button';
     newBtn.className = 'secondary-btn';
     newBtn.innerHTML = '<i class="fas fa-plus"></i> New Chat';
-    newBtn.addEventListener('click', () => newConversationBtn.click());
+    newBtn.addEventListener('click', () => createChatInWorkspace());
     actions.appendChild(browseBtn);
     actions.appendChild(newBtn);
     welcome.appendChild(actions);
@@ -1330,54 +1888,72 @@ function showWelcomeScreen() {
 
 // ─── Event Listeners ─────────────────────────────────────────────────────────
 function initializeEventListeners() {
-    newConversationBtn.addEventListener('click', async () => {
-        try {
-            const body = new URLSearchParams({ name: 'New Chat' });
-            if (currentWorkspacePath) body.append('workspace_path', currentWorkspacePath);
-            if (window.CodeChatPrivacy) {
-                await CodeChatPrivacy.persistModeIfNeeded();
-                body.append('mode', CodeChatPrivacy.selectedMode());
-                CodeChatPrivacy.appendConnectedConfirm(body);
-            }
-            const resp = await fetch('/new-conversation', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-                body
-            });
-            const data = await resp.json();
-            if (!resp.ok) throw new Error(data.error || 'Failed to create conversation');
-            currentConversationIdInput.value = data.conversation_id;
-            if (window.CodeChatPrivacy) CodeChatPrivacy.applyConversation({ mode: data.mode, messages: [] });
-            getConversationContainer().innerHTML = '';
-            codeForm.reset();
-            fileNameSpan.textContent = 'Attach File';
-            updateTokenCounters({ total_input_tokens: 0, total_output_tokens: 0, total_tokens: 0 });
-            conversationList.insertBefore(createConversationListItem(data), conversationList.firstChild);
-            if (window.CodeChatHarness) {
-                CodeChatHarness.showPendingChanges([]);
-                CodeChatHarness.showCheckpoints([]);
-                if (CodeChatHarness.onConversationShown) CodeChatHarness.onConversationShown(data.conversation_id);
-            }
-        } catch (e) {
-            console.error('Error creating conversation:', e);
-        }
-    });
+    if (newWorkspaceBtn) {
+        newWorkspaceBtn.addEventListener('click', () => openFolder());
+    }
 
-    fileInput.addEventListener('change', (e) => {
-        const files = Array.from(e.target.files || []);
-        const file = files[0];
-        if (files.length > 1) {
-            fileNameSpan.textContent = `${files.length} files`;
-        } else if (file) {
-            fileNameSpan.textContent = file.name;
-            const sizeMB = (file.size / (1024 * 1024)).toFixed(2);
-            if (file.size > 1024 * 1024) {
-                fileNameSpan.title = `${sizeMB}MB - will be compressed`;
-            }
+    function refreshAttachmentLabel() {
+        const files = Array.from(fileInput.files || []);
+        const staged = stagedNativeAttachments.slice();
+        const total = files.length + staged.length;
+        if (total > 1) {
+            fileNameSpan.textContent = `${total} files`;
+        } else if (files[0]) {
+            fileNameSpan.textContent = files[0].name;
+        } else if (staged[0]) {
+            fileNameSpan.textContent = staged[0].name;
         } else {
             fileNameSpan.textContent = 'Attach File';
         }
+    }
+
+    async function chooseAttachments() {
+        try {
+            const resp = await fetch('/pick-files', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ initial: currentWorkspacePath || '' })
+            });
+            const data = await resp.json().catch(() => ({}));
+            if (data.cancelled) return;
+            if (resp.ok && Array.isArray(data.files) && data.files.length) {
+                stagedNativeAttachments = stagedNativeAttachments.concat(data.files);
+                refreshAttachmentLabel();
+                return;
+            }
+            showToast(data.error || 'Could not open the file picker', 'error');
+            if (/source folder/i.test(data.error || '')) {
+                const settingsBtn = document.getElementById('open-settings');
+                if (settingsBtn) settingsBtn.click();
+            }
+        } catch (err) {
+            showToast(err.message || 'Could not open the file picker', 'error');
+        }
+    }
+
+    const attachBtn = document.getElementById('attach-file-btn');
+    if (attachBtn) attachBtn.addEventListener('click', () => chooseAttachments());
+
+    fileInput.addEventListener('change', () => {
+        refreshAttachmentLabel();
     });
+
+    window.CodeChatAttachments = {
+        staged: function () { return stagedNativeAttachments.slice(); },
+        clear: function () {
+            stagedNativeAttachments = [];
+            refreshAttachmentLabel();
+        },
+        appendTo: function (formData) {
+            stagedNativeAttachments.forEach(function (item) {
+                if (item && item.id) formData.append('attachment_id', item.id);
+            });
+            return formData;
+        },
+        count: function () {
+            return (fileInput.files ? fileInput.files.length : 0) + stagedNativeAttachments.length;
+        }
+    };
 
     codeForm.addEventListener('submit', (event) => {
         if (window.CodeChatHarness) return CodeChatHarness.handleFormSubmit(event);
@@ -1400,15 +1976,15 @@ function initializeEventListeners() {
         }
         if ((e.ctrlKey || e.metaKey) && e.key === 'n') {
             e.preventDefault();
-            newConversationBtn.click();
+            createChatInWorkspace();
         }
         if (e.key === 'Escape') {
             document.querySelectorAll('.context-window').forEach(w => w.remove());
             closeMediaViewer();
             fileViewerModal.style.display = 'none';
             browseModal.style.display = 'none';
-            const concurrentModal = document.getElementById('concurrent-run-modal');
-            if (concurrentModal) concurrentModal.style.display = 'none';
+            const settingsModal = document.getElementById('settings-modal');
+            if (settingsModal) settingsModal.style.display = 'none';
         }
     });
 
@@ -1438,7 +2014,6 @@ function initializeApplication() {
     initializeTheme();
     initializeSidebar();
     initializeSidebarTabs();
-    initializeWorkspace();
     initializeBrowseModal();
     initializeFileTree();
     initializeLightbox();
@@ -1451,7 +2026,12 @@ function initializeApplication() {
     initializeEventListeners();
     if (window.CodeChatHarness) CodeChatHarness.initialize();
     if (window.CodeChatPrivacy) CodeChatPrivacy.initialize();
+    document.querySelectorAll('.modal-overlay').forEach((modal) => {
+        modal.style.display = 'none';
+        if (modal.hasAttribute('hidden')) modal.hidden = true;
+    });
     showWelcomeScreen();
+    initializeWorkspace();
     hideSplashScreen();
 }
 

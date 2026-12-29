@@ -42,16 +42,26 @@ python -m venv venv
 .\venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
+On Linux, also install the native window packages:
+
+```bash
+./venv/bin/python -m pip install -r requirements-linux.txt
+```
+
 3. Choose one install type. See the next two sections.
 4. Start CodeChat with `start-codechat.bat`, or with the CodeChat desktop shortcut.
 
-The start script starts the local model if needed, starts CodeChat, and opens the page in your browser.
+The start script starts the local model if needed, starts CodeChat, and opens the CodeChat program window.
+
+On macOS or Linux, start with `bash ./start-codechat.sh`. That path also opens the program window.
 
 To recreate the desktop shortcut:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\install-shortcut.ps1
 ```
+
+On Linux, `bash ./install-shortcut.sh` writes a desktop launcher for the same window.
 
 ## Local-only install
 

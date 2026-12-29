@@ -10,7 +10,25 @@ import time
 import traceback
 import urllib.error
 import urllib.request
+import webbrowser
 
+from desktop import (
+    WINDOW_BACKGROUND,
+    WINDOW_HEIGHT,
+    WINDOW_MIN_SIZE,
+    WINDOW_TITLE,
+    WINDOW_WIDTH,
+    apply_app_identity,
+    browser_fallback_allowed,
+    native_window_missing_help,
+    release_window_lock,
+    resolve_window_backend,
+    reuse_running_window,
+    server_only_requested,
+    watch_windows_window_icon,
+    window_backend,
+    window_icon_path,
+)
 from paths import data_root, frozen, resolve_llm_root, resource_root
 
 
@@ -78,7 +96,7 @@ def honor_install_profile(argv: list[str] | None = None) -> None:
         return
 
 
-from app import app  # noqa: E402
+from app import app, prepare_runtime  # noqa: E402
 from security import require_loopback_bind  # noqa: E402
 
 
@@ -126,14 +144,6 @@ def json_quote(message: str) -> str:
     return '"' + message.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n") + '"'
 
 
-def window_backend() -> str:
-    if sys.platform == "win32":
-        return "edgechromium"
-    if sys.platform == "darwin":
-        return "cocoa"
-    return "qt"
-
-
 def webview_storage_path() -> str:
     path = ROOT / "webview-private"
     path.mkdir(parents=True, exist_ok=True)
@@ -157,6 +167,7 @@ def ensure_local_model() -> None:
 
 
 def start_server(host: str, port: int) -> None:
+    prepare_runtime()
     app.run(host=host, port=port, debug=False, threaded=True, use_reloader=False)
 
 
@@ -169,7 +180,51 @@ def wait_for_ui(url: str, timeout_sec: float = 20.0) -> None:
     raise TimeoutError("CodeChat window could not reach the local app.")
 
 
+def ui_url(host: str, port: int) -> str:
+    return f"http://[{host}]:{port}" if ":" in host else f"http://{host}:{port}"
+
+
+def keep_server_alive() -> None:
+    while True:
+        time.sleep(1)
+
+
+def open_browser_fallback(url: str) -> None:
+    webbrowser.open(url)
+    keep_server_alive()
+
+
+def start_native_window(url: str) -> None:
+    apply_app_identity()
+    apply_webview2_browser_args()
+    import webview
+
+    # pywebview default: target=_blank / NewWindowRequested opens the OS browser.
+    # That browser is outside CodeChat. Loading the URL in this window would
+    # replace the app UI, so the default stays in place.
+    webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = True
+
+    icon = window_icon_path()
+    webview.create_window(
+        WINDOW_TITLE,
+        url,
+        width=WINDOW_WIDTH,
+        height=WINDOW_HEIGHT,
+        min_size=WINDOW_MIN_SIZE,
+        background_color=WINDOW_BACKGROUND,
+        text_select=True,
+    )
+    threading.Thread(target=watch_windows_window_icon, daemon=True).start()
+    webview.start(
+        gui=resolve_window_backend(),
+        private_mode=True,
+        storage_path=webview_storage_path(),
+        icon=icon,
+    )
+
+
 def main() -> None:
+    apply_app_identity()
     honor_install_profile()
     apply_webview2_browser_args()
     try:
@@ -178,39 +233,38 @@ def main() -> None:
         show_error(str(exc))
         raise SystemExit(1)
     port = int(os.getenv("CODECHAT_PORT") or os.getenv("PORT") or "5000")
-    url = f"http://[{host}]:{port}" if ":" in host else f"http://{host}:{port}"
+    url = ui_url(host, port)
+    owns_window = False
     try:
+        if not server_only_requested():
+            if reuse_running_window():
+                return
+            owns_window = True
         if not (port_open(port) and http_ok(url)):
             server = threading.Thread(target=start_server, args=(host, port), daemon=True)
             server.start()
             wait_for_ui(url)
         threading.Thread(target=ensure_local_model, daemon=True).start()
-        if os.getenv("CODECHAT_NO_WINDOW") == "1":
-            while True:
-                time.sleep(1)
-        apply_webview2_browser_args()
-        import webview
-
-        # pywebview default: target=_blank / NewWindowRequested opens the OS browser.
-        # That browser is outside CodeChat. Loading the URL in this window would
-        # replace the app UI, so the default stays in place.
-        webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = True
-
-        webview.create_window(
-            "CodeChat",
-            url,
-            width=1280,
-            height=840,
-            min_size=(960, 640),
-        )
-        webview.start(
-            gui=window_backend(),
-            private_mode=True,
-            storage_path=webview_storage_path(),
-        )
+        if server_only_requested():
+            keep_server_alive()
+            return
+        try:
+            start_native_window(url)
+        except Exception as exc:
+            if browser_fallback_allowed():
+                show_error(
+                    "CodeChat could not open its program window, so it opened the local page instead.\n"
+                    f"{native_window_missing_help()}\n{exc}"
+                )
+                open_browser_fallback(url)
+                return
+            raise RuntimeError(f"{native_window_missing_help()}\n{exc}") from exc
     except Exception:
         show_error(traceback.format_exc())
         raise SystemExit(1)
+    finally:
+        if owns_window:
+            release_window_lock()
 
 
 if __name__ == "__main__":
