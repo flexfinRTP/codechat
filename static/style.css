@@ -733,6 +733,7 @@ body {
 
 .message-body { padding: var(--spacing-md); max-width: 100%; min-width: 0; }
 .message-content { line-height: 1.7; word-wrap: break-word; overflow-wrap: break-word; }
+.streaming-plain { white-space: pre-wrap; }
 .message-content p { margin-bottom: var(--spacing-sm); }
 .message-content p:last-child { margin-bottom: 0; }
 .message-content ul, .message-content ol { padding-left: var(--spacing-lg); margin-bottom: var(--spacing-sm); }

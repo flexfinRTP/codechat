@@ -6,7 +6,15 @@ import json
 from typing import Any, Dict, List, Optional, Tuple
 
 from session_memory import SESSION_MARK, split_system_memory, summarize_history
-from tokens import count_tokens, estimate_tokens, media_tokens, message_text
+from tokens import (
+    cheap_tokens,
+    count_packed,
+    count_tokens,
+    estimate_tokens,
+    media_tokens,
+    message_blob,
+    message_text,
+)
 
 MEMORY_MARK = "\n\nCACHED RUN MEMORY:\n"
 KEEP_RECENT_TOOLS = 4
@@ -18,24 +26,21 @@ def _count(text: str, base_url: str) -> Tuple[int, str]:
     return count_tokens(text, base_url)
 
 
-def message_blob(message: dict) -> str:
-    parts = [message_text(message)]
-    tool_calls = message.get("tool_calls")
-    if tool_calls:
-        parts.append(json.dumps(tool_calls, ensure_ascii=False))
-    if message.get("tool_call_id"):
-        parts.append(str(message.get("tool_call_id")))
-    return "\n".join(part for part in parts if part)
+def reserved_output_tokens(max_tokens: int, context_window: int, extra_tokens: int = 0) -> int:
+    """Keep room for a normal reply without locking half the window."""
+    window = max(1, int(context_window))
+    requested = max(1, int(max_tokens))
+    cap = max(768, window // 6)
+    reserved = max(256, min(requested, cap, max(256, window - 512)))
+    if extra_tokens:
+        reserved = min(reserved, max(256, window // 3))
+    return reserved
 
 
 def measure_messages(messages: List[dict], base_url: str) -> Tuple[int, str]:
-    total = 0
-    source = "server"
-    for message in messages:
-        count, part_source = _count(message_blob(message), base_url)
-        total += count + media_tokens(message) + 4
-        if part_source != "server":
-            source = "estimate"
+    blobs = [message_blob(message) for message in messages]
+    count, source = count_packed(blobs, base_url)
+    total = count + sum(media_tokens(message) for message in messages) + 4 * len(messages)
     return total, source
 
 
@@ -43,6 +48,13 @@ def estimate_messages(messages: List[dict], extra_tokens: int = 0) -> int:
     total = extra_tokens
     for message in messages:
         total += estimate_tokens(message_blob(message)) + media_tokens(message) + 4
+    return total
+
+
+def cheap_messages(messages: List[dict], extra_tokens: int = 0) -> int:
+    total = extra_tokens
+    for message in messages:
+        total += cheap_tokens(message_blob(message)) + media_tokens(message) + 4
     return total
 
 
@@ -111,36 +123,40 @@ def evict_oldest_media(messages: List[dict], protected: Optional[set] = None) ->
 def apply_run_memory(messages: List[dict], memory: str) -> List[dict]:
     if not messages or messages[0].get("role") != "system":
         return messages
+    current = str(messages[0].get("content") or "")
+    base = current.split(MEMORY_MARK, 1)[0] if MEMORY_MARK in current else current
+    next_content = (base + MEMORY_MARK + memory) if memory else base
+    if next_content == current:
+        return messages
     working = [dict(message) for message in messages]
-    base = str(working[0].get("content") or "")
-    if MEMORY_MARK in base:
-        base = base.split(MEMORY_MARK, 1)[0]
-    if memory:
-        working[0]["content"] = base + MEMORY_MARK + memory
-    else:
-        working[0]["content"] = base
+    working[0]["content"] = next_content
     return working
+
+
+NESTED_MARK = "\n\nNESTED INSTRUCTIONS:\n"
 
 
 def apply_history_summary(system_prompt: str, summary: str) -> str:
     text = str(system_prompt or "")
     marker = "\nEarlier conversation summary:\n"
-    if marker in text:
-        head, rest = text.split(marker, 1)
-        cached = ""
-        if MEMORY_MARK in rest:
-            _, cached_body = rest.split(MEMORY_MARK, 1)
+    nested = ""
+    cached = ""
+    if NESTED_MARK in text:
+        text, nested_body = text.split(NESTED_MARK, 1)
+        if MEMORY_MARK in nested_body:
+            nested_body, cached_body = nested_body.split(MEMORY_MARK, 1)
             cached = MEMORY_MARK + cached_body
-        text = head + cached
-    if not summary:
-        return text.strip()
-    block = marker + summary.strip()
-    if MEMORY_MARK in text:
-        head, cached_body = text.split(MEMORY_MARK, 1)
-        return (head + block + MEMORY_MARK + cached_body).strip()
-    if SESSION_MARK in text:
-        return (text + block).strip()
-    return (text + SESSION_MARK + "Earlier conversation summary:\n" + summary.strip()).strip()
+        nested = NESTED_MARK + nested_body
+    elif MEMORY_MARK in text:
+        text, cached_body = text.split(MEMORY_MARK, 1)
+        cached = MEMORY_MARK + cached_body
+    if marker in text:
+        text = text.split(marker, 1)[0]
+    if summary:
+        text = text.rstrip() + marker + summary.strip()
+    elif SESSION_MARK not in text and summary:
+        text = text + SESSION_MARK + "Earlier conversation summary:\n" + summary.strip()
+    return (text + nested + cached).strip()
 
 
 def truncate_system_preserving_memory(system_prompt: str, keep_tokens: int) -> str:
@@ -213,8 +229,9 @@ def compact_run_messages(
     memory: str = "",
     task_text: str = "",
     aggressive: bool = False,
+    base_url: str = "",
 ) -> Dict[str, Any]:
-    reserved = max(256, min(max_tokens, context_window // 2))
+    reserved = reserved_output_tokens(max_tokens, context_window, extra_tokens)
     budget = max(512, context_window - reserved - extra_tokens)
     if aggressive:
         budget = max(512, int(budget * 0.8))
@@ -249,7 +266,7 @@ def compact_run_messages(
         )
 
     def used() -> int:
-        return estimate_messages(working, 0)
+        return cheap_messages(working, 0)
 
     start = 1 if working and working[0].get("role") == "system" else 0
     protected_media = {task_index} if task_index is not None else set()
@@ -277,10 +294,10 @@ def compact_run_messages(
     if dropped and working and working[0].get("role") == "system":
         summary = summarize_history(dropped)
         if summary:
-            working[0] = set_message_text(
-                working[0],
-                apply_history_summary(str(working[0].get("content") or ""), summary),
-            )
+            current = str(working[0].get("content") or "")
+            updated = apply_history_summary(current, summary)
+            if updated != current:
+                working[0] = set_message_text(working[0], updated)
 
     if used() > budget:
         for index, message in enumerate(working):
@@ -305,6 +322,23 @@ def compact_run_messages(
 
     working = drop_orphan_tools(working)
     used_tokens = used()
+    source = "estimate"
+    if base_url:
+        packed_used, source = measure_messages(working, base_url)
+        if packed_used > budget:
+            packed_used, source = measure_messages(working, base_url)
+        used_tokens = packed_used if source == "server" else max(used_tokens, packed_used)
+        if used_tokens > budget and not aggressive:
+            return compact_run_messages(
+                working,
+                context_window,
+                max_tokens,
+                extra_tokens=extra_tokens,
+                memory=memory,
+                task_text=task_text,
+                aggressive=True,
+                base_url=base_url,
+            )
     return {
         "messages": working,
         "used_tokens": used_tokens,
@@ -314,7 +348,7 @@ def compact_run_messages(
         "fits": used_tokens <= budget,
         "compacted": True,
         "dropped_messages": len(dropped),
-        "token_source": "estimate",
+        "token_source": source,
     }
 
 
@@ -329,9 +363,7 @@ def fit_context(
     goal: str = "",
     extra_tokens: int = 0,
 ) -> Dict[str, Any]:
-    reserved = max(256, min(max_tokens, context_window // 2))
-    if extra_tokens:
-        reserved = min(reserved, max(256, context_window // 3))
+    reserved = reserved_output_tokens(max_tokens, context_window, extra_tokens)
     budget = max(512, context_window - reserved - extra_tokens)
     working_history = list(history)
     dropped: List[dict] = []
@@ -342,38 +374,62 @@ def fit_context(
     def pack() -> List[dict]:
         return [{"role": "system", "content": system}] + working_history + [user_message]
 
-    used, source = measure_messages(pack(), base_url)
+    def cheap_used() -> int:
+        return cheap_messages(pack(), 0)
+
+    used = cheap_used()
     while used > budget and evict_oldest_media(working_history):
-        used, source = measure_messages(pack(), base_url)
+        used = cheap_used()
     while used > budget and len(working_history) > KEEP_RECENT_HISTORY:
         dropped.append(working_history.pop(0))
-        used, source = measure_messages(pack(), base_url)
+        used = cheap_used()
 
     while used > budget and working_history:
         dropped.append(working_history.pop(0))
-        used, source = measure_messages(pack(), base_url)
+        used = cheap_used()
     while used > budget and evict_oldest_media(working_history):
-        used, source = measure_messages(pack(), base_url)
+        used = cheap_used()
 
     if dropped:
         summary = summarize_history(dropped, prior_summary, goal)
         if summary:
             system = apply_history_summary(system, summary)
             summarized = True
-            used, source = measure_messages(pack(), base_url)
+            used = cheap_used()
 
     trimmed_system = False
+    packed_calls = 0
+
+    def packed_measure() -> Tuple[int, str]:
+        nonlocal packed_calls
+        packed_calls += 1
+        return measure_messages(pack(), base_url)
+
+    used, source = packed_measure()
+    while used > budget and packed_calls < 4:
+        if evict_oldest_media(working_history):
+            used, source = packed_measure()
+            continue
+        if working_history:
+            dropped.append(working_history.pop(0))
+            if not summarized:
+                summary = summarize_history(dropped, prior_summary, goal)
+                if summary:
+                    system = apply_history_summary(system, summary)
+                    summarized = True
+            used, source = packed_measure()
+            continue
+        break
+
     if used > budget:
         overflow = used - budget
-        system_tokens, sys_source = _count(system, base_url)
-        if sys_source != "server":
-            source = "estimate"
+        system_tokens = cheap_tokens(system)
         keep_tokens = max(200, system_tokens - overflow)
         trimmed = truncate_system_preserving_memory(system, keep_tokens)
         if trimmed != system:
             system = trimmed + "\n\n[System context truncated to fit the context window.]"
             trimmed_system = True
-            used, source = measure_messages(pack(), base_url)
+            used, source = packed_measure()
 
     packed = pack()
     if used > budget:
@@ -381,12 +437,14 @@ def fit_context(
             packed,
             context_window,
             max_tokens,
+            extra_tokens=extra_tokens,
             task_text=message_text(user_message),
             aggressive=True,
+            base_url=base_url,
         )
         packed = compacted["messages"]
         used = compacted["used_tokens"]
-        source = "estimate"
+        source = compacted.get("token_source") or "estimate"
 
     return {
         "messages": packed,

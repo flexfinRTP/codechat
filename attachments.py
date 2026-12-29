@@ -169,6 +169,8 @@ def _fill_prepared_media(record: Dict, path: Path) -> None:
     record["mime"] = prepared.get("mime") or record.get("mime")
     record["data_url"] = prepared.get("data_url") or ""
     record["frames"] = int(prepared.get("frames") or 1)
+    record["width"] = int(prepared.get("width") or 0)
+    record["height"] = int(prepared.get("height") or 0)
     record["note"] = prepared.get("note") or ""
 
 
@@ -223,10 +225,15 @@ def build_user_content(
         suffix = Path(item.get("name") or item.get("path") or "").suffix.lower()
         image_ok = item["kind"] == "image" and suffix in VISION_IMAGE_SUFFIXES
         if image_ok and vision_enabled and item.get("data_url"):
-            media_parts.append({
+            image_part = {
                 "type": "image_url",
                 "image_url": {"url": item["data_url"]},
-            })
+            }
+            if item.get("width"):
+                image_part["width"] = int(item["width"])
+            if item.get("height"):
+                image_part["height"] = int(item["height"])
+            media_parts.append(image_part)
             note = f" {item['note']}" if item.get("note") else ""
             text_parts.append(f"[Attached image: {item['name']}]{note}")
         elif item["kind"] == "image" and suffix not in VISION_IMAGE_SUFFIXES:
@@ -237,11 +244,16 @@ def build_user_content(
                 f"[Attached image: {item['name']} saved at {item['path']}. {reason}]"
             )
         elif item["kind"] == "video" and video_enabled and item.get("data_url"):
-            media_parts.append({
+            video_part = {
                 "type": "video_url",
                 "video_url": {"url": item["data_url"]},
                 "frames": int(item.get("frames") or 1),
-            })
+            }
+            if item.get("width"):
+                video_part["width"] = int(item["width"])
+            if item.get("height"):
+                video_part["height"] = int(item["height"])
+            media_parts.append(video_part)
             note = f" {item['note']}" if item.get("note") else ""
             text_parts.append(f"[Attached video: {item['name']}]{note}")
         elif item["kind"] == "video":

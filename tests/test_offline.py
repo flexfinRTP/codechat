@@ -26,7 +26,12 @@ class OfflineAssetTests(unittest.TestCase):
             self.assertNotIn(token, html)
         self.assertIn("vendor/fontawesome/css/all.min.css", html)
         self.assertIn("vendor/fonts/fonts.css", html)
-        self.assertIn("vendor/mermaid/mermaid.min.js", html)
+        mermaid_vendor = VENDOR / "mermaid" / "mermaid.min.js"
+        self.assertTrue(mermaid_vendor.is_file())
+        self.assertGreater(mermaid_vendor.stat().st_size, 0)
+        self.assertNotIn("vendor/mermaid/mermaid.min.js", html)
+        embed = (ROOT / "static" / "embed.js").read_text(encoding="utf-8")
+        self.assertIn("/static/vendor/mermaid/mermaid.min.js", embed)
 
     def test_vendor_files_exist(self):
         for relative in REQUIRED_VENDOR:
@@ -57,6 +62,15 @@ class OfflineAssetTests(unittest.TestCase):
             ".github/workflows/build-codechat.yml",
         ):
             self.assertTrue((ROOT / name).is_file(), name)
+
+    def test_release_publishes_when_one_platform_fails(self):
+        workflow = (ROOT / ".github" / "workflows" / "build-codechat.yml").read_text(encoding="utf-8")
+        self.assertIn("always()", workflow)
+        self.assertIn("needs.test.result == 'success'", workflow)
+        self.assertIn("needs.windows.result == 'success' || needs.macos.result == 'success' || needs.linux.result == 'success'", workflow)
+        self.assertIn("No platform packages were built", workflow)
+        self.assertIn("Missing from this build:", workflow)
+        self.assertIn('if [[ -f "$path" ]]', workflow)
 
     def test_launchers_open_the_native_window(self):
         launcher = (ROOT / "launcher.py").read_text(encoding="utf-8")

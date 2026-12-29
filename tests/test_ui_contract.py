@@ -303,6 +303,13 @@ class UiContractTests(unittest.TestCase):
         )
         self.assertIsNotNone(token_handler)
         self.assertIn("updateStreamingContent(", token_handler.group(0))
+        restore = re.search(
+            r"function restoreRunView\(run\) \{[\s\S]*?function onConversationShown",
+            harness,
+        )
+        self.assertIsNotNone(restore)
+        self.assertIn("paintStreamingPlainText(run.assistantEl)", restore.group(0))
+        self.assertNotIn("renderFinishedAssistant(run.assistantEl, run.raw", restore.group(0))
 
     def test_pending_and_checkpoints_require_conversation_id_in_js(self):
         harness = (ROOT / "static" / "harness.js").read_text(encoding="utf-8")

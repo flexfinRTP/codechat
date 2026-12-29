@@ -10,7 +10,9 @@ from typing import Dict, Optional
 
 IGNORE_DIRS = {
     ".git", "__pycache__", "node_modules", ".venv", "venv", ".env",
-    "env", ".idea", ".vscode", ".cursor", "dist", "build",
+    "env", ".idea", ".vscode", ".cursor", "dist", "build", ".next",
+    ".nuxt", "target", "bin", "obj", ".tox", ".mypy_cache", ".pytest_cache",
+    "coverage", ".nyc_output", ".sass-cache",
 }
 
 
@@ -20,7 +22,7 @@ class WorkspaceWatcher:
         self._lock = threading.Lock()
         self._workspace: Optional[str] = None
         self._revision = 0
-        self._fingerprint = ""
+        self._stamps: Dict[str, str] = {}
         self._changed_paths = []
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -30,7 +32,7 @@ class WorkspaceWatcher:
             resolved = str(Path(workspace).resolve()) if workspace else None
             if resolved != self._workspace:
                 self._workspace = resolved
-                self._fingerprint = ""
+                self._stamps = {}
                 self._changed_paths = []
                 self._revision += 1
         self.start()
@@ -58,16 +60,11 @@ class WorkspaceWatcher:
     def _scan(self) -> None:
         with self._lock:
             workspace = self._workspace
+            previous = dict(self._stamps)
         if not workspace or not os.path.isdir(workspace):
             return
-        entries = []
+        current: Dict[str, str] = {}
         changed = []
-        previous = {}
-        if self._fingerprint:
-            for item in self._fingerprint.split("\n"):
-                if "\t" in item:
-                    path, stamp = item.split("\t", 1)
-                    previous[path] = stamp
         try:
             for root, dirs, files in os.walk(workspace):
                 dirs[:] = [name for name in dirs if name not in IGNORE_DIRS and not name.startswith(".")]
@@ -82,20 +79,19 @@ class WorkspaceWatcher:
                         continue
                     stamp = f"{stat.st_mtime_ns}:{stat.st_size}"
                     rel = str(path)
-                    entries.append(f"{rel}\t{stamp}")
+                    current[rel] = stamp
                     if previous and previous.get(rel) != stamp:
                         changed.append(rel)
-            current_paths = {entry.split("\t", 1)[0] for entry in entries}
-            for old_path in previous:
-                if old_path not in current_paths:
-                    changed.append(old_path)
+            if previous:
+                for old_path in previous:
+                    if old_path not in current:
+                        changed.append(old_path)
         except OSError:
             return
-        fingerprint = "\n".join(sorted(entries))
         with self._lock:
-            if self._fingerprint and fingerprint != self._fingerprint:
+            if self._stamps and current != self._stamps:
                 self._revision += 1
                 self._changed_paths = changed[:200]
-            elif not self._fingerprint:
+            elif not self._stamps:
                 self._changed_paths = []
-            self._fingerprint = fingerprint
+            self._stamps = current

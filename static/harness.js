@@ -130,6 +130,12 @@
         return path ? `${label}: ${path}` : label;
     }
 
+    function setHudText(el, text) {
+        if (!el) return;
+        const value = text == null ? '' : String(text);
+        if (el.textContent !== value) el.textContent = value;
+    }
+
     function renderRunHud() {
         const elapsed = runHud.startedAt ? (Date.now() - runHud.startedAt) / 1000 : 0;
         const outTokens = Math.max(0, Math.round(runHud.outChars / 4));
@@ -141,38 +147,45 @@
         const used = $('budget-tokens') ? $('budget-tokens').textContent : '0';
         const windowSize = $('budget-window') ? $('budget-window').textContent : '0';
         if ($('processing-phase')) {
-            $('processing-phase').textContent = runHud.phase;
+            setHudText($('processing-phase'), runHud.phase);
             $('processing-phase').title = runHud.phase || '';
         }
         if ($('processing-status')) {
-            $('processing-status').textContent = runHud.detail;
+            setHudText($('processing-status'), runHud.detail);
             $('processing-status').title = runHud.detail || '';
         }
-        if ($('processing-elapsed')) $('processing-elapsed').textContent = `${elapsed.toFixed(1)}s`;
-        if ($('processing-step')) $('processing-step').textContent = `${runHud.round}/${runHud.maxRounds}`;
-        if ($('processing-out')) $('processing-out').textContent = String(outTokens);
-        if ($('processing-speed')) $('processing-speed').textContent = `${speed.toFixed(1)} t/s`;
-        if ($('processing-context')) $('processing-context').textContent = `${used}/${windowSize}`;
+        setHudText($('processing-elapsed'), `${elapsed.toFixed(1)}s`);
+        setHudText($('processing-step'), `${runHud.round}/${runHud.maxRounds}`);
+        setHudText($('processing-out'), String(outTokens));
+        setHudText($('processing-speed'), `${speed.toFixed(1)} t/s`);
+        setHudText($('processing-context'), `${used}/${windowSize}`);
         const overlay = $('processing-overlay');
-        if (overlay) overlay.classList.toggle('prefill-active', prefillActive);
+        if (overlay && overlay.classList.contains('prefill-active') !== prefillActive) {
+            overlay.classList.toggle('prefill-active', prefillActive);
+        }
         if ($('processing-meter-fill')) {
             const total = Number(runHud.promptTokens) || 0;
             const processed = Number(runHud.promptProcessed) || 0;
             const pct = prefillActive && total > 0
                 ? Math.max(0, Math.min(100, (processed / total) * 100))
                 : Math.max(8, Math.min(100, (runHud.round / Math.max(1, runHud.maxRounds)) * 100));
-            $('processing-meter-fill').style.width = `${pct}%`;
+            const width = `${pct}%`;
+            if ($('processing-meter-fill').style.width !== width) {
+                $('processing-meter-fill').style.width = width;
+            }
         }
         const toolEl = $('processing-tool');
         if (toolEl) {
-            toolEl.hidden = !runHud.tool;
-            toolEl.textContent = runHud.tool;
+            const hideTool = !runHud.tool;
+            if (toolEl.hidden !== hideTool) toolEl.hidden = hideTool;
+            setHudText(toolEl, runHud.tool);
             toolEl.title = runHud.tool || '';
         }
         const thinkingEl = $('processing-thinking');
         if (thinkingEl) {
-            thinkingEl.hidden = !runHud.thinkingLive;
-            thinkingEl.textContent = runHud.thinkingLive || '';
+            const hideThinking = !runHud.thinkingLive;
+            if (thinkingEl.hidden !== hideThinking) thinkingEl.hidden = hideThinking;
+            setHudText(thinkingEl, runHud.thinkingLive || '');
             thinkingEl.title = runHud.thinkingLive || '';
         }
         syncAssistantWaitStatus(viewedRun());
@@ -216,10 +229,11 @@
         }
         const phaseEl = wait.querySelector('.assistant-wait-phase');
         const detailEl = wait.querySelector('.assistant-wait-detail');
-        if (phaseEl) phaseEl.textContent = phase;
+        if (phaseEl && phaseEl.textContent !== phase) phaseEl.textContent = phase;
         if (detailEl) {
-            detailEl.textContent = detail;
-            detailEl.hidden = !detail || detail === phase;
+            if (detailEl.textContent !== detail) detailEl.textContent = detail;
+            const hideDetail = !detail || detail === phase;
+            if (detailEl.hidden !== hideDetail) detailEl.hidden = hideDetail;
         }
     }
 
@@ -824,11 +838,24 @@
         const thinking = contentEl.dataset.thinking || '';
         const existing = contentEl.querySelector('.thinking-block');
         const wasOpen = existing ? existing.open : thinkingExpanded();
-        if (existing) existing.remove();
-        if (!thinking) return;
+        if (!thinking) {
+            if (existing) existing.remove();
+            return;
+        }
+        const open = contentEl.dataset.thinkingLive === 'true' ? true : wasOpen;
+        if (existing) {
+            existing.open = open;
+            const pre = existing.querySelector('pre');
+            if (pre) {
+                if (pre.textContent !== thinking) pre.textContent = thinking;
+                pre.scrollTop = pre.scrollHeight;
+            }
+            if (existing !== contentEl.firstChild) contentEl.insertBefore(existing, contentEl.firstChild);
+            return;
+        }
         const think = document.createElement('details');
         think.className = 'thinking-block';
-        think.open = contentEl.dataset.thinkingLive === 'true' ? true : wasOpen;
+        think.open = open;
         think.innerHTML = '<summary>Thinking</summary><pre></pre>';
         think.querySelector('pre').textContent = thinking;
         contentEl.insertBefore(think, contentEl.firstChild);
@@ -836,14 +863,98 @@
         pre.scrollTop = pre.scrollHeight;
     }
 
+    function bindInlineCodeButtons(rootEl) {
+        if (!rootEl) return;
+        rootEl.querySelectorAll('.inline-apply-btn').forEach(btn => {
+            if (btn.dataset.bound === '1') return;
+            btn.dataset.bound = '1';
+            btn.addEventListener('click', () => {
+                const block = btn.closest('.rich-preview-block') || btn.closest('.inline-code-block');
+                const codeEl = block && block.querySelector('code');
+                const path = btn.dataset.path;
+                if (codeEl && typeof applyCodeToFile === 'function') applyCodeToFile(codeEl.textContent, path);
+            });
+        });
+        rootEl.querySelectorAll('.inline-copy-btn').forEach(btn => {
+            if (btn.dataset.bound === '1') return;
+            btn.dataset.bound = '1';
+            btn.addEventListener('click', async () => {
+                const block = btn.closest('.rich-preview-block') || btn.closest('.inline-code-block');
+                const codeEl = block && block.querySelector('code');
+                if (!codeEl) return;
+                try {
+                    await navigator.clipboard.writeText(codeEl.textContent);
+                    btn.innerHTML = '<i class="fas fa-check"></i>';
+                    setTimeout(() => { btn.innerHTML = '<i class="fas fa-copy"></i>'; }, 2000);
+                } catch (e) { console.error('Copy failed:', e); }
+            });
+        });
+    }
+
+    function cancelStreamingPaint(run) {
+        if (!run || !run.streamPaintRaf) return;
+        cancelAnimationFrame(run.streamPaintRaf);
+        run.streamPaintRaf = 0;
+    }
+
+    function paintStreamingPlainText(contentEl) {
+        if (!contentEl) return;
+        const raw = contentEl.dataset.raw || '';
+        const wait = contentEl.querySelector('.assistant-wait-status');
+        if (wait && (String(raw).trim() || String(contentEl.dataset.thinking || '').trim())) wait.remove();
+        Array.from(contentEl.childNodes).forEach(node => {
+            if (node.nodeType !== 1) {
+                node.remove();
+                return;
+            }
+            if (!node.classList.contains('thinking-block')
+                && !node.classList.contains('streaming-plain')
+                && !node.classList.contains('assistant-wait-status')) {
+                node.remove();
+            }
+        });
+        let streamEl = contentEl.querySelector('.streaming-plain');
+        if (!raw) {
+            if (streamEl) streamEl.remove();
+            return;
+        }
+        if (!streamEl) {
+            streamEl = document.createElement('div');
+            streamEl.className = 'streaming-plain';
+            contentEl.appendChild(streamEl);
+        }
+        if (streamEl.textContent !== raw) streamEl.textContent = raw;
+        const container = getConversationContainer();
+        if (container) container.scrollTop = container.scrollHeight;
+    }
+
+    function renderFinishedAssistant(contentEl, raw, thinking) {
+        if (!contentEl) return;
+        contentEl.dataset.raw = raw || '';
+        if (thinking != null) contentEl.dataset.thinking = thinking;
+        contentEl.innerHTML = formatMessageContent(contentEl.dataset.raw);
+        renderThinking(contentEl);
+        if (window.CodeChatEmbed) CodeChatEmbed.hydrate(contentEl);
+        bindInlineCodeButtons(contentEl);
+    }
+
     function updateStreamingContent(contentEl, extra, run) {
         if (run) run.raw = (run.raw || '') + extra;
         if (!contentEl) return;
         contentEl.dataset.raw = run ? run.raw : ((contentEl.dataset.raw || '') + extra);
-        contentEl.innerHTML = formatMessageContent(contentEl.dataset.raw);
-        renderThinking(contentEl);
-        if (window.CodeChatEmbed) CodeChatEmbed.hydrate(contentEl);
-        getConversationContainer().scrollTop = getConversationContainer().scrollHeight;
+        if (String(contentEl.dataset.raw || '').trim() || String(contentEl.dataset.thinking || '').trim()) {
+            const wait = contentEl.querySelector('.assistant-wait-status');
+            if (wait) wait.remove();
+        }
+        if (run) {
+            if (run.streamPaintRaf) return;
+            run.streamPaintRaf = requestAnimationFrame(() => {
+                run.streamPaintRaf = 0;
+                paintStreamingPlainText(run.assistantEl || contentEl);
+            });
+            return;
+        }
+        paintStreamingPlainText(contentEl);
     }
 
     function localAttachments() {
@@ -970,11 +1081,14 @@
         run.assistantEl.dataset.thinking = run.thinking || '';
         run.assistantEl.dataset.thinkingLive = 'true';
         run.assistantEl.dataset.raw = run.raw || '';
+        cancelStreamingPaint(run);
         if (run.raw) {
-            run.assistantEl.innerHTML = formatMessageContent(run.raw);
-            if (window.CodeChatEmbed) CodeChatEmbed.hydrate(run.assistantEl);
+            paintStreamingPlainText(run.assistantEl);
+            run.assistantEl.dataset.thinkingLive = 'true';
+            renderThinking(run.assistantEl);
+        } else {
+            renderThinking(run.assistantEl);
         }
-        renderThinking(run.assistantEl);
         syncAssistantWaitStatus(run);
         container.scrollTop = container.scrollHeight;
     }
@@ -1057,6 +1171,7 @@
             assistantEl: null,
             raw: '',
             thinking: '',
+            streamPaintRaf: 0,
             toolEvents: [],
             plan: [],
             userText: String(prompt || '').trim(),
@@ -1164,6 +1279,7 @@
                             runHud = run.hud;
                             renderRunHud();
                         }
+                        if (viewing && run.assistantEl) clearAssistantWaitStatus(run);
                         updateStreamingContent(viewing ? run.assistantEl : null, event.text, run);
                     }
                     if (event.type === 'thinking') {
@@ -1180,6 +1296,7 @@
                             renderRunHud();
                             run.assistantEl.dataset.thinking = run.thinking;
                             run.assistantEl.dataset.thinkingLive = 'true';
+                            clearAssistantWaitStatus(run);
                             renderThinking(run.assistantEl);
                             getConversationContainer().scrollTop = getConversationContainer().scrollHeight;
                         }
@@ -1268,10 +1385,8 @@
                 run.raw = completed.response || run.raw || '';
                 run.thinking = completed.thinking || run.thinking || '';
                 if (viewing && run.assistantEl) {
-                    run.assistantEl.innerHTML = formatMessageContent(run.raw);
-                    run.assistantEl.dataset.thinking = run.thinking;
-                    renderThinking(run.assistantEl);
-                    if (window.CodeChatEmbed) CodeChatEmbed.hydrate(run.assistantEl);
+                    cancelStreamingPaint(run);
+                    renderFinishedAssistant(run.assistantEl, run.raw, run.thinking);
                     if (completed.artifacts && completed.artifacts.length) {
                         completed.artifacts.forEach((artifact, index) => {
                             getConversationContainer().appendChild(createCodeArtifact(
@@ -1297,8 +1412,8 @@
                 if (completed.cutoff) showToast('Plan unfinished. Reply continue to resume the remaining steps.', 'warning');
             } else if ((run.raw || '').trim()) {
                 if (viewing && run.assistantEl) {
-                    run.assistantEl.innerHTML = formatMessageContent(run.raw);
-                    if (window.CodeChatEmbed) CodeChatEmbed.hydrate(run.assistantEl);
+                    cancelStreamingPaint(run);
+                    renderFinishedAssistant(run.assistantEl, run.raw, run.thinking);
                 }
                 showToast('Kept the streamed output after the run ended', 'warning');
             } else {
@@ -1309,8 +1424,8 @@
             if (e.name !== 'AbortError') {
                 if ((run.raw || '').trim()) {
                     if (viewing && run.assistantEl) {
-                        run.assistantEl.innerHTML = formatMessageContent(run.raw);
-                        if (window.CodeChatEmbed) CodeChatEmbed.hydrate(run.assistantEl);
+                        cancelStreamingPaint(run);
+                        renderFinishedAssistant(run.assistantEl, run.raw, run.thinking);
                     }
                     showToast(e.message || 'Kept the streamed output', 'warning');
                 } else if (viewing) {
@@ -1324,6 +1439,7 @@
                 }
             }
         } finally {
+            cancelStreamingPaint(run);
             clearAssistantWaitStatus(run);
             runs.delete(runKey(convId));
             markConversationRunning(convId, false);

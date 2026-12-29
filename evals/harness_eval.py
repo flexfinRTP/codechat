@@ -65,10 +65,13 @@ def main() -> int:
         failed += not check("write-stays-pending", result.get("pending") and target.read_text(encoding="utf-8") == "keep\n")
 
         db = ConversationDatabase(str(Path(tmp) / "eval.db"))
-        harness = HarnessDatabase(db)
-        first = harness.stage_change(1, str(target), "keep\n", "changed\n")
-        second = harness.stage_change(1, str(target), "changed\n", "final\n")
-        failed += not check("restage-keeps-original", second["original_content"] == "keep\n" and second["id"] == first["id"])
+        try:
+            harness = HarnessDatabase(db)
+            first = harness.stage_change(1, str(target), "keep\n", "changed\n")
+            second = harness.stage_change(1, str(target), "changed\n", "final\n")
+            failed += not check("restage-keeps-original", second["original_content"] == "keep\n" and second["id"] == first["id"])
+        finally:
+            db.close()
 
     failed += not check("strip-tool-markup", strip_tool_markup("Done\n<tool_call>{}</tool_call>") == "Done")
 

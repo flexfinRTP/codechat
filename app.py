@@ -51,6 +51,7 @@ from patches import apply_hunks, hunks_from_texts
 from harness_guard import clip_block, last_work_digest, newest_within
 from tools import ToolRuntime, apply_schema_budget, builtin_tool_specs, tool_schemas
 from watcher import WorkspaceWatcher
+from context_budget import measure_messages
 from tokens import count_tokens, media_tokens, message_text, server_root, using_token_policy
 from agent import (
     conversation_run,
@@ -64,6 +65,7 @@ from agent import (
     stream_completion,
 )
 from session_memory import (
+    apply_session_to_system,
     load_session,
     session_prompt_note,
     should_resume_plan,
@@ -328,7 +330,9 @@ def assemble_run_tools(
     permissions: Permissions,
 ) -> tuple[ToolRegistry, List[Dict[str, Any]], List[str], str]:
     registry = ToolRegistry()
-    registry.extend(builtin_tool_specs(runtime, detect_vision(settings), detect_video(settings)))
+    vision_enabled = settings["vision_enabled"] if "vision_enabled" in settings else detect_vision(settings)
+    video_enabled = settings["video_enabled"] if "video_enabled" in settings else detect_video(settings)
+    registry.extend(builtin_tool_specs(runtime, vision_enabled, video_enabled))
     skills = discover_skills(workspace=workspace)
     if skills:
         registry.extend(skill_tool_specs(skills))
@@ -504,8 +508,8 @@ def _warmup_workspace_prompt(
                 conv_id = None
         if conv_id:
             settings = run_settings_for(conv_id, settings)
-            context = prepare_conversation_context(conv_id, include_file_tree=True)
-            system_prompt = context["system"]
+            context = prepare_conversation_context(conv_id)
+            system_prompt = apply_session_to_system(context["system"], load_session(context.get("session") or {}))
             workspace_path = context.get("workspace_path") or workspace_path
         else:
             if chat_policy(None).is_private:
@@ -523,8 +527,10 @@ def _warmup_workspace_prompt(
         warm = dict(settings)
         warm["base_url"] = settings.get("base_url") or local_base_url()
         warm["_policy"] = settings.get("_policy") or policy_for({"mode": MODE_PRIVATE}, install_profile())
+        warm["vision_enabled"] = detect_vision(warm)
+        warm["video_enabled"] = detect_video(warm)
         client = current_client(warm)
-        schemas = tool_schemas(detect_vision(warm), detect_video(warm))
+        schemas = tool_schemas(warm["vision_enabled"], warm["video_enabled"])
         try:
             runtime = ToolRuntime(
                 workspace_path, {}, lambda *args: {},
@@ -539,12 +545,17 @@ def _warmup_workspace_prompt(
                 system_prompt = system_prompt + "\n\n" + notice
         except Exception:
             pass
+        warm_messages = [{"role": "system", "content": system_prompt}]
+        if conv_id:
+            for message in (context.get("messages") or []):
+                role = message.get("role")
+                if role in ("user", "assistant"):
+                    warm_messages.append({"role": role, "content": message.get("content") or ""})
+        if len(warm_messages) == 1:
+            warm_messages.append({"role": "user", "content": "warmup"})
         stream = client.chat.completions.create(
             model=warm["model"] if not warm["_policy"].is_private else read_runtime().get("model_id") or warm["model"],
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": "."},
-            ],
+            messages=warm_messages,
             tools=schemas,
             tool_choice="auto",
             max_tokens=1,
@@ -653,6 +664,42 @@ def _writable_conversation_path(path: str, conversation_id=None) -> Path:
     if workspace:
         return confine_to_workspace(path, workspace, write=True)
     return confine_to_workspaces(path, write=True)
+
+
+_TREE_CACHE: Dict[tuple, str] = {}
+_PROMPT_BLOCK_CACHE: Dict[tuple, str] = {}
+
+
+def _workspace_revision() -> int:
+    try:
+        return int((workspace_watcher.snapshot() or {}).get("revision") or 0)
+    except Exception:
+        return 0
+
+
+def cached_prompt_block(kind: str, workspace: str, max_chars: int, builder) -> str:
+    key = (kind, str(workspace), int(max_chars), _workspace_revision())
+    cached = _PROMPT_BLOCK_CACHE.get(key)
+    if cached is not None:
+        return cached
+    value = builder() or ""
+    if len(_PROMPT_BLOCK_CACHE) > 64:
+        _PROMPT_BLOCK_CACHE.clear()
+    _PROMPT_BLOCK_CACHE[key] = value
+    return value
+
+
+def cached_directory_tree(root_path: str, max_depth: int = 3) -> str:
+    revision = _workspace_revision()
+    key = (str(root_path), int(max_depth), revision)
+    cached = _TREE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    tree = get_directory_tree(root_path, max_depth=max_depth)
+    if len(_TREE_CACHE) > 32:
+        _TREE_CACHE.clear()
+    _TREE_CACHE[key] = tree
+    return tree
 
 
 def get_directory_tree(root_path: str, max_depth: int = 3, current_depth: int = 0) -> str:
@@ -787,7 +834,7 @@ RULES:
     if workspace_path and os.path.isdir(workspace_path):
         prompt += f"\n\nWORKSPACE: {workspace_path}\n"
         if include_file_tree:
-            tree = get_directory_tree(workspace_path, max_depth=3)
+            tree = cached_directory_tree(workspace_path, max_depth=3)
             prompt += f"FILE STRUCTURE:\n{clip_block(tree, window // 3, 'use list_dir for the rest')}\n"
 
     if contexts:
@@ -845,23 +892,38 @@ def prepare_conversation_context(
     plan_mode: bool = False,
     extra_blocks: Optional[List[str]] = None,
     include_file_tree: Optional[bool] = None,
+    vision_enabled: Optional[bool] = None,
+    video_enabled: Optional[bool] = None,
 ) -> Dict[str, Any]:
     messages = conversation_db.get_conversation_messages(conversation_id)
     contexts = conversation_db.get_project_contexts(conversation_id)
     code_artifacts = conversation_db.get_code_artifacts(conversation_id)
     workspace_path = conversation_db.get_workspace(conversation_id)
     settings = run_settings_for(conversation_id)
-    vision_enabled = detect_vision(settings)
-    video_enabled = detect_video(settings)
+    if vision_enabled is None:
+        vision_enabled = detect_vision(settings)
+    if video_enabled is None:
+        video_enabled = detect_video(settings)
 
     session = _conversation_session(conversation_id, messages)
     blocks = list(extra_blocks or [])
     if workspace_path:
-        instructions = load_instructions(workspace_path, max_chars=max(1200, int(settings.get("context_window") or 16384) // 8))
+        instruction_budget = max(1200, int(settings.get("context_window") or 16384) // 8)
+        instructions = cached_prompt_block(
+            "instructions",
+            workspace_path,
+            instruction_budget,
+            lambda: load_instructions(workspace_path, max_chars=instruction_budget),
+        )
         if instructions:
             blocks.append("WORKSPACE INSTRUCTIONS (AGENTS.md / CLAUDE.md):\n" + instructions)
-        skills = discover_skills(workspace=workspace_path)
-        catalog = catalog_prompt(skills, max_chars=max(400, int(settings.get("context_window") or 16384) // 16))
+        skill_budget = max(400, int(settings.get("context_window") or 16384) // 16)
+        catalog = cached_prompt_block(
+            "skills",
+            workspace_path,
+            skill_budget,
+            lambda: catalog_prompt(discover_skills(workspace=workspace_path), max_chars=skill_budget),
+        )
         if catalog:
             blocks.append(catalog)
     system_context = build_agent_system_prompt(
@@ -1587,7 +1649,12 @@ def add_folder_context():
 
         added = []
         skipped = []
-        for fp in sorted(root.rglob("*")):
+        walked = []
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [name for name in dirnames if name not in IGNORE_DIRS and not name.startswith(".")]
+            for name in filenames:
+                walked.append(Path(dirpath) / name)
+        for fp in sorted(walked):
             if len(added) >= max_files:
                 break
             try:
@@ -1765,6 +1832,9 @@ def process():
     conversation_db.lock_conversation_mode(conversation_id)
     vision_enabled = detect_vision(settings)
     video_enabled = detect_video(settings)
+    settings = dict(settings)
+    settings["vision_enabled"] = vision_enabled
+    settings["video_enabled"] = video_enabled
     saved_attachments = []
     try:
         for upload in uploads:
@@ -1794,7 +1864,12 @@ def process():
         metadata={"attachments": [public_attachment(item) for item in saved_attachments]},
     )
 
-    context = prepare_conversation_context(conversation_id, plan_mode=plan_mode)
+    context = prepare_conversation_context(
+        conversation_id,
+        plan_mode=plan_mode,
+        vision_enabled=vision_enabled,
+        video_enabled=video_enabled,
+    )
     history = list(context["messages"])
     if history and history[-1]["role"] == "user":
         history = history[:-1]
@@ -1839,9 +1914,7 @@ def process():
         register_workspace(workspace_path)
         workspace_watcher.set_workspace(workspace_path)
 
-    overlay: Dict[str, str] = {}
-    for change in harness_db.list_pending(conversation_id):
-        overlay[change["path"]] = change["proposed_content"]
+    overlay: Dict[str, str] = harness_db.pending_overlay(conversation_id)
 
     def stage_change(path: str, original: str, proposed: str) -> Dict[str, Any]:
         if not workspace_path:
@@ -1904,14 +1977,16 @@ def process():
             plan_mode=plan_mode,
             conversation_id=conversation_id,
             record_private_path=record_path,
-            vision_enabled=detect_vision(settings),
-            video_enabled=detect_video(settings),
+            vision_enabled=vision_enabled,
+            video_enabled=video_enabled,
         )
         client = current_client(settings)
         registry, schemas, deferred, schema_notice = assemble_run_tools(
             runtime, policy, settings, workspace_path, plan_mode, client, run, permissions
         )
         settings = dict(settings)
+        settings["vision_enabled"] = vision_enabled
+        settings["video_enabled"] = video_enabled
         settings["tool_schemas"] = schemas
         if schema_notice:
             context["system"] = context["system"] + "\n\n" + schema_notice
@@ -2436,13 +2511,18 @@ def workspace_revision():
                 changed.add(str(Path(changed_path).resolve()))
             except OSError:
                 changed.add(str(changed_path))
-        for ctx in conversation_db.get_project_contexts(int(conversation_id)):
-            ctx_path = Path(ctx["file_path"])
+        matching_paths = []
+        for stored_path in conversation_db.list_project_context_paths(int(conversation_id)):
+            ctx_path = Path(stored_path)
             try:
                 resolved_ctx = str(ctx_path.resolve())
             except OSError:
                 resolved_ctx = str(ctx_path)
-            if resolved_ctx in changed and ctx_path.is_file():
+            if resolved_ctx in changed:
+                matching_paths.append(stored_path)
+        for ctx in conversation_db.get_project_contexts_for_paths(int(conversation_id), matching_paths):
+            ctx_path = Path(ctx["file_path"])
+            if ctx_path.is_file():
                 try:
                     ctx_path = _confine_read(str(ctx_path), workspace)
                 except (PermissionError, ValueError):
@@ -2502,14 +2582,8 @@ def context_budget_route():
         })
     context = prepare_conversation_context(int(conversation_id))
     messages = [{"role": "system", "content": context["system"]}] + context["messages"]
-    used = 0
-    source = "server"
     with using_token_policy(policy):
-        for message in messages:
-            count, part_source = count_tokens(message_text(message), settings["base_url"])
-            used += count + media_tokens(message)
-            if part_source != "server":
-                source = "estimate"
+        used, source = measure_messages(messages, settings["base_url"])
     return jsonify({
         "context_window": window,
         "used_tokens": used,

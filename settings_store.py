@@ -73,7 +73,7 @@ class SettingsStore:
         if settings["vision_mode"] not in ("auto", "on", "off"):
             settings["vision_mode"] = "auto"
         settings["context_window"] = max(1024, settings["context_window"])
-        settings["max_tokens"] = max(1, min(settings["max_tokens"], max(256, settings["context_window"] // 2)))
+        settings["max_tokens"] = max(1, min(settings["max_tokens"], max(256, settings["context_window"] - 512)))
         if settings["max_tool_rounds"] == 12:
             settings["max_tool_rounds"] = 40
         settings["max_tool_rounds"] = max(1, min(settings["max_tool_rounds"], 80))

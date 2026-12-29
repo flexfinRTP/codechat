@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -42,6 +43,17 @@ def estimate_tokens(text: str) -> int:
     if not text:
         return 0
     return max(1, (len(text.encode("utf-8")) + 2) // 3)
+
+
+def cheap_tokens(text: str) -> int:
+    """Conservative local count used only to choose what to drop."""
+    if not text:
+        return 0
+    utf8 = len(text.encode("utf-8"))
+    return max(estimate_tokens(text), (utf8 + 1) // 2)
+
+
+PACK_SEP = "\n\n\x1e\n\n"
 
 
 def count_tokens(
@@ -91,32 +103,69 @@ def count_tokens(
 
 
 def count_many(parts: Iterable[str], base_url: str, policy: Optional[ChatPolicy] = None) -> Tuple[int, str]:
-    total = 0
-    source = "server"
-    for part in parts:
-        count, part_source = count_tokens(part, base_url, policy=policy)
-        total += count
-        if part_source != "server":
-            source = "estimate"
-    return total, source
+    return count_packed(parts, base_url, policy=policy)
+
+
+def count_packed(
+    parts: Iterable[str],
+    base_url: str,
+    timeout: float = 8.0,
+    policy: Optional[ChatPolicy] = None,
+) -> Tuple[int, str]:
+    """Tokenize one joined pack. A per-part fudge covers BPE merges at the separators."""
+    blobs = [part or "" for part in parts]
+    if not blobs:
+        return 0, "server"
+    joined = PACK_SEP.join(blobs)
+    count, source = count_tokens(joined, base_url, timeout=timeout, policy=policy)
+    if source != "server":
+        count = sum(cheap_tokens(part) for part in blobs)
+    return count + len(blobs), source
 
 
 IMAGE_MAX_TOKENS = 2116
+IMAGE_MIN_TOKENS = 1024
+IMAGE_PATCH = 28
 VIDEO_FPS = 4.0
 VIDEO_MAX_FRAMES = 8
 
 
+def _part_size(part: dict) -> Tuple[int, int]:
+    width = part.get("width")
+    height = part.get("height")
+    nested = part.get("image_url") if isinstance(part.get("image_url"), dict) else None
+    if nested:
+        width = width or nested.get("width")
+        height = height or nested.get("height")
+    nested_video = part.get("video_url") if isinstance(part.get("video_url"), dict) else None
+    if nested_video:
+        width = width or nested_video.get("width")
+        height = height or nested_video.get("height")
+    try:
+        return int(width or 0), int(height or 0)
+    except (TypeError, ValueError):
+        return 0, 0
+
+
+def vision_tokens_for_size(width: int, height: int, unknown: int = IMAGE_MAX_TOKENS) -> int:
+    if width > 0 and height > 0:
+        patches = math.ceil(width / IMAGE_PATCH) * math.ceil(height / IMAGE_PATCH)
+        return max(IMAGE_MIN_TOKENS, min(IMAGE_MAX_TOKENS, patches))
+    return unknown
+
+
 def media_part_tokens(part: dict) -> int:
     kind = part.get("type")
+    width, height = _part_size(part)
     if kind == "image_url":
-        return IMAGE_MAX_TOKENS
+        return vision_tokens_for_size(width, height, IMAGE_MAX_TOKENS)
     if kind in ("video_url", "input_video"):
         frames = part.get("frames") or VIDEO_MAX_FRAMES
         try:
             frames = max(1, min(VIDEO_MAX_FRAMES, int(frames)))
         except (TypeError, ValueError):
             frames = VIDEO_MAX_FRAMES
-        return frames * IMAGE_MAX_TOKENS
+        return frames * vision_tokens_for_size(width, height, IMAGE_MAX_TOKENS)
     return 0
 
 
@@ -147,4 +196,12 @@ def message_text(message: dict) -> str:
     tool_calls = message.get("tool_calls")
     if tool_calls:
         text = (text + "\n" + json.dumps(tool_calls, ensure_ascii=False)).strip()
+    if message.get("tool_call_id"):
+        text = (text + "\n" + str(message.get("tool_call_id"))).strip()
+    if message.get("name"):
+        text = (text + "\n" + str(message.get("name"))).strip()
     return text
+
+
+def message_blob(message: dict) -> str:
+    return message_text(message)

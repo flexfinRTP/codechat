@@ -321,7 +321,7 @@ def apply_session_to_system(system_prompt: str, session: Optional[Dict[str, Any]
 
 def split_system_memory(system_prompt: str) -> tuple[str, str]:
     text = str(system_prompt or "")
-    marks = [mark for mark in (SESSION_MARK, "\n\nCACHED RUN MEMORY:\n") if mark in text]
+    marks = [mark for mark in (SESSION_MARK, "\n\nNESTED INSTRUCTIONS:\n", "\n\nCACHED RUN MEMORY:\n") if mark in text]
     if not marks:
         return text, ""
     first = min(text.find(mark) for mark in marks)

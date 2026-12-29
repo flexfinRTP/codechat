@@ -6,7 +6,7 @@ import json
 from typing import Dict, List, Optional
 
 from database import ConversationDatabase
-from patches import hunks_from_texts, make_unified_diff
+from patches import make_unified_diff, parse_unified_diff
 
 
 class HarnessDatabase:
@@ -80,7 +80,7 @@ class HarnessDatabase:
             row = conn.execute("SELECT * FROM pending_changes WHERE id = ?", (change_id,)).fetchone()
         return self._decorate(dict(row)) if row else None
 
-    def list_pending(self, conversation_id: int) -> List[Dict]:
+    def list_pending(self, conversation_id: int, decorate: bool = True) -> List[Dict]:
         with self.db.get_connection() as conn:
             rows = conn.execute(
                 """
@@ -90,7 +90,22 @@ class HarnessDatabase:
                 """,
                 (conversation_id,),
             ).fetchall()
-        return [self._decorate(dict(row)) for row in rows]
+        items = [dict(row) for row in rows]
+        if not decorate:
+            return items
+        return [self._decorate(row) for row in items]
+
+    def pending_overlay(self, conversation_id: int) -> Dict[str, str]:
+        with self.db.get_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT path, proposed_content FROM pending_changes
+                WHERE conversation_id = ? AND status = 'pending'
+                ORDER BY id ASC
+                """,
+                (conversation_id,),
+            ).fetchall()
+        return {row["path"]: row["proposed_content"] for row in rows}
 
     def set_status(self, change_id: int, status: str) -> None:
         with self.db.get_connection() as conn:
@@ -127,7 +142,20 @@ class HarnessDatabase:
         return dict(row) if row else None
 
     def _decorate(self, row: Dict) -> Dict:
-        hunks = hunks_from_texts(row["original_content"], row["proposed_content"])
-        row["diff"] = make_unified_diff(row["path"], row["original_content"], row["proposed_content"])
-        row["hunks"] = hunks
+        diff = make_unified_diff(row["path"], row["original_content"], row["proposed_content"])
+        parsed = parse_unified_diff(diff)
+        hunks = parsed[0]["hunks"] if parsed else []
+        row["diff"] = diff
+        row["hunks"] = [
+            {
+                "id": index,
+                "old_start": hunk["old_start"],
+                "old_count": hunk["old_count"],
+                "new_start": hunk["new_start"],
+                "new_count": hunk["new_count"],
+                "lines": hunk["lines"],
+                "header": f"@@ -{hunk['old_start']},{hunk['old_count']} +{hunk['new_start']},{hunk['new_count']} @@",
+            }
+            for index, hunk in enumerate(hunks)
+        ]
         return row

@@ -102,7 +102,11 @@ jobs:
           path: dist/CodeChat-linux-local-only.zip
 
   release:
-    if: github.event_name != 'pull_request'
+    if: >
+      always() &&
+      github.event_name != 'pull_request' &&
+      needs.test.result == 'success' &&
+      (needs.windows.result == 'success' || needs.macos.result == 'success' || needs.linux.result == 'success')
     needs: [test, windows, macos, linux]
     runs-on: ubuntu-24.04
     permissions:
@@ -117,13 +121,32 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          gh release view desktop-latest >/dev/null 2>&1 && gh release delete desktop-latest --yes
-          gh release create desktop-latest \
+          assets=()
+          missing=()
+          for path in \
             dist/CodeChat-windows/CodeChat-windows.zip \
             dist/CodeChat-windows-local-only/CodeChat-windows-local-only.zip \
             dist/CodeChat-macos/CodeChat-macos.zip \
             dist/CodeChat-macos-local-only/CodeChat-macos-local-only.zip \
             dist/CodeChat-linux/CodeChat-linux.zip \
-            dist/CodeChat-linux-local-only/CodeChat-linux-local-only.zip \
+            dist/CodeChat-linux-local-only/CodeChat-linux-local-only.zip
+          do
+            if [[ -f "$path" ]]; then
+              assets+=("$path")
+            else
+              missing+=("$(basename "$path")")
+            fi
+          done
+          if [[ ${#assets[@]} -eq 0 ]]; then
+            echo "No platform packages were built"
+            exit 1
+          fi
+          notes="Portable CodeChat apps for Windows, macOS, and Linux. Each zip opens its own program window. Local-only zips keep every chat private."
+          if [[ ${#missing[@]} -gt 0 ]]; then
+            notes="$notes Missing from this build: ${missing[*]}."
+          fi
+          gh release view desktop-latest >/dev/null 2>&1 && gh release delete desktop-latest --yes
+          gh release create desktop-latest \
+            "${assets[@]}" \
             --title "CodeChat Download - Local Private Uncensored Chat + Coding Harness" \
-            --notes "Portable CodeChat apps for Windows, macOS, and Linux. Each zip opens its own program window. Local-only zips keep every chat private."
+            --notes "$notes"

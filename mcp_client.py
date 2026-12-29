@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -23,6 +24,7 @@ APPROVALS_NAME = "mcp_approvals.json"
 CONNECT_TIMEOUT = 30.0
 CALL_TIMEOUT = 60.0
 LIST_TIMEOUT = 30.0
+TOOLS_CACHE_TTL = 45.0
 SHUTDOWN_TIMEOUT = 15.0
 MAX_RESULT_CHARS = 50_000
 MAX_TOOL_NAME = 64
@@ -71,6 +73,7 @@ class McpManager:
         self._thread: threading.Thread | None = None
         self._loop_ready = threading.Event()
         self._closed = False
+        self._tool_cache: dict[tuple[str, str], tuple[str, float, list[dict[str, Any]]]] = {}
 
     def list_servers(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -108,6 +111,7 @@ class McpManager:
             servers[name] = cleaned
             self._write_config(servers)
             self._drop_runtime(name)
+        self._invalidate_tools(name)
         self._close_server_sessions(name)
         return {"ok": True, "name": name}
 
@@ -123,6 +127,7 @@ class McpManager:
             approvals.pop(name, None)
             self._write_approvals(approvals)
             self._drop_runtime(name)
+        self._invalidate_tools(name)
         self._close_server_sessions(name)
         return {"ok": True, "name": name}
 
@@ -137,7 +142,10 @@ class McpManager:
         if blocked:
             self._set_runtime(name, _mode_key(policy), status="blocked", error=blocked, tools=[], changed=False)
             raise PolicyError(blocked)
+        self._invalidate_tools(name)
         tools = self._connect_and_list(name, cfg, policy)
+        with self._lock:
+            self._tool_cache[self._cache_key(name, policy)] = (_config_hash(cfg), time.monotonic(), tools)
         pins = {tool["name"]: tool["hash"] for tool in tools}
         with self._lock:
             approvals = self._read_approvals()
@@ -165,6 +173,7 @@ class McpManager:
             approvals.pop(name, None)
             self._write_approvals(approvals)
             self._drop_runtime(name)
+        self._invalidate_tools(name)
         self._close_server_sessions(name)
         return {"ok": True, "name": name}
 
@@ -294,10 +303,27 @@ class McpManager:
         tools = session.list_tools(LIST_TIMEOUT)
         return [_tool_record(tool) for tool in tools]
 
+    def _cache_key(self, name: str, policy: ChatPolicy) -> tuple[str, str]:
+        return (name, _mode_key(policy))
+
+    def _invalidate_tools(self, name: str) -> None:
+        with self._lock:
+            for key in [item for item in self._tool_cache if item[0] == name]:
+                self._tool_cache.pop(key, None)
+
     def _ensure_tools(self, name: str, cfg: dict, policy: ChatPolicy) -> list[dict[str, Any]]:
+        key = self._cache_key(name, policy)
+        config_hash = _config_hash(cfg)
+        now = time.monotonic()
+        with self._lock:
+            cached = self._tool_cache.get(key)
+        if cached and cached[0] == config_hash and now - cached[1] < TOOLS_CACHE_TTL:
+            return [dict(item) for item in cached[2]]
         session = self._session_for(name, cfg, policy)
-        tools = session.list_tools(LIST_TIMEOUT)
-        return [_tool_record(tool) for tool in tools]
+        tools = [_tool_record(tool) for tool in session.list_tools(LIST_TIMEOUT)]
+        with self._lock:
+            self._tool_cache[key] = (config_hash, now, tools)
+        return [dict(item) for item in tools]
 
     def _session_for(self, name: str, cfg: dict, policy: ChatPolicy) -> "_Session":
         key = (name, _mode_key(policy))
@@ -403,6 +429,8 @@ class McpManager:
     def _drop_runtime(self, name: str) -> None:
         for key in [item for item in self._runtime if item[0] == name]:
             self._runtime.pop(key, None)
+        for key in [item for item in self._tool_cache if item[0] == name]:
+            self._tool_cache.pop(key, None)
 
     def _close_server_sessions(self, name: str) -> None:
         with self._lock:

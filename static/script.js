@@ -2019,9 +2019,6 @@ function initializeApplication() {
     initializeLightbox();
     initializeChatMedia();
     initializeFileViewer();
-    if (window.mermaid) {
-        mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', theme: 'dark' });
-    }
     initializeConversationHandlers();
     initializeEventListeners();
     if (window.CodeChatHarness) CodeChatHarness.initialize();
@@ -2041,11 +2038,8 @@ function hideSplashScreen() {
     if (!splash) return;
     const status = document.getElementById('splash-status');
     if (status) status.textContent = 'Ready';
-    // Small delay so the loader is visible even on fast loads
-    setTimeout(() => {
-        splash.classList.add('hidden');
-        setTimeout(() => splash.remove(), 500);
-    }, 700);
+    splash.classList.add('hidden');
+    setTimeout(() => splash.remove(), 500);
 }
 
 // Fallback: never leave the splash stuck if initialization throws

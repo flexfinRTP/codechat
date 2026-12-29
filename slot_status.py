@@ -5,32 +5,14 @@ from __future__ import annotations
 import time
 from typing import Any, Dict, List, Optional
 
-import requests
-
-from runtime_control import local_base_url
-from tokens import server_root
+from runtime_control import local_base_url, read_slots
 
 _last_sample: Dict[str, float] = {"at": 0.0, "processed": 0.0}
 
 
-def fetch_slots(base_url: Optional[str] = None, timeout: float = 0.6) -> Optional[List[dict]]:
+def fetch_slots(base_url: Optional[str] = None, timeout: float = 0.6, policy=None) -> Optional[List[dict]]:
     """Return slot records, or None when /slots is unavailable."""
-    try:
-        root = server_root(base_url or local_base_url())
-        response = requests.get(f"{root}/slots", timeout=timeout)
-        if not response.ok:
-            return None
-        payload = response.json()
-    except (requests.RequestException, ValueError, TypeError, OSError):
-        return None
-    if isinstance(payload, list):
-        return [item for item in payload if isinstance(item, dict)]
-    if isinstance(payload, dict):
-        for key in ("slots", "value"):
-            records = payload.get(key)
-            if isinstance(records, list):
-                return [item for item in records if isinstance(item, dict)]
-    return None
+    return read_slots(base_url or local_base_url(), timeout=timeout, policy=policy)
 
 
 def slot_decoded(slot: Optional[dict]) -> int:

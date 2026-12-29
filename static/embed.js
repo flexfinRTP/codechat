@@ -382,6 +382,80 @@
         return formatted;
     }
 
+    const MERMAID_SRC = '/static/vendor/mermaid/mermaid.min.js';
+    let mermaidLoadPromise = null;
+
+    function mermaidTheme() {
+        const theme = (typeof document !== 'undefined' && document.body)
+            ? document.body.getAttribute('data-theme')
+            : 'dark';
+        return theme === 'light' ? 'default' : 'dark';
+    }
+
+    function initializeMermaid() {
+        if (!root.mermaid || typeof root.mermaid.initialize !== 'function') return;
+        root.mermaid.initialize({
+            startOnLoad: false,
+            securityLevel: 'strict',
+            theme: mermaidTheme()
+        });
+    }
+
+    function loadMermaid() {
+        if (root.mermaid && typeof root.mermaid.run === 'function') {
+            initializeMermaid();
+            return Promise.resolve(root.mermaid);
+        }
+        if (mermaidLoadPromise) return mermaidLoadPromise;
+        mermaidLoadPromise = new Promise(function (resolve, reject) {
+            if (typeof document === 'undefined') {
+                mermaidLoadPromise = null;
+                reject(new Error('Mermaid loader needs a document'));
+                return;
+            }
+            const script = document.createElement('script');
+            script.src = MERMAID_SRC;
+            script.async = true;
+            script.onload = function () {
+                if (root.mermaid && typeof root.mermaid.run === 'function') {
+                    initializeMermaid();
+                    resolve(root.mermaid);
+                } else {
+                    mermaidLoadPromise = null;
+                    reject(new Error('Mermaid failed to load'));
+                }
+            };
+            script.onerror = function () {
+                mermaidLoadPromise = null;
+                reject(new Error('Mermaid failed to load'));
+            };
+            (document.head || document.documentElement).appendChild(script);
+        });
+        return mermaidLoadPromise;
+    }
+
+    function runMermaidNodes(rootEl) {
+        const nodes = rootEl.querySelectorAll('.mermaid');
+        if (!nodes.length) return;
+        const paint = function () {
+            const live = rootEl.querySelectorAll('.mermaid');
+            if (!live.length || !root.mermaid || typeof root.mermaid.run !== 'function') return;
+            try {
+                initializeMermaid();
+                root.mermaid.run({ nodes: live });
+            } catch (err) {
+                console.error('Mermaid render failed:', err);
+            }
+        };
+        if (root.mermaid && typeof root.mermaid.run === 'function') {
+            paint();
+            return;
+        }
+        loadMermaid().then(paint).catch(function () {
+            /* leave escaped source visible */
+        });
+    }
+
     function hydrate(rootEl) {
         if (!rootEl) return;
         rootEl.querySelectorAll('.inline-preview-toggle').forEach(function (btn) {
@@ -415,16 +489,7 @@
             });
         });
 
-        if (root.mermaid && typeof root.mermaid.run === 'function') {
-            const nodes = rootEl.querySelectorAll('.mermaid');
-            if (nodes.length) {
-                try {
-                    root.mermaid.run({ nodes: nodes });
-                } catch (err) {
-                    console.error('Mermaid render failed:', err);
-                }
-            }
-        }
+        runMermaidNodes(rootEl);
     }
 
     const api = {

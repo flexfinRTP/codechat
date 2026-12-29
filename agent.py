@@ -38,7 +38,7 @@ from harness_guard import (
 )
 from slot_status import model_wait_status
 from runtime_control import detect_video, detect_vision
-from context_budget import apply_history_summary, compact_run_messages, fit_context
+from context_budget import apply_history_summary, cheap_messages, compact_run_messages, fit_context, measure_messages
 from patches import hunks_from_texts, make_unified_diff
 from session_memory import (
     apply_session_to_system,
@@ -64,6 +64,7 @@ logger = logging.getLogger(__name__)
 
 RECAP_MIN_DROPPED = 4  # fewer lost messages than this are covered by the clipped digest
 RECAP_EVERY = 6  # newly dropped messages before the summary is rebuilt
+RECAP_SKIP_IF_SUMMARIZED = 8  # extractive digest is enough until this many messages drop
 
 CONTINUE_PROMPT = (
     "Continue the same task from the cutoff. Do not repeat text already written. "
@@ -330,8 +331,8 @@ def stream_completion(client: OpenAI, settings: dict, messages: List[dict], use_
     if use_tools:
         kwargs["tools"] = run_tool_schemas(settings)
         kwargs["tool_choice"] = "auto"
-    if settings.get("reasoning_effort"):
-        kwargs["extra_body"] = {"chat_template_kwargs": {"reasoning_effort": settings["reasoning_effort"]}}
+    effort = settings.get("reasoning_effort") or "low"
+    kwargs["extra_body"] = {"chat_template_kwargs": {"reasoning_effort": effort}}
     return client.chat.completions.create(**kwargs)
 
 
@@ -404,7 +405,7 @@ def should_keep_going(finish_reason: Optional[str], visible: str, plan: List[dic
         return True
     if not (visible or "").strip() and tool_trace:
         return True
-    return len(tool_trace) >= 3
+    return False
 
 
 def fallback_output(task: str, plan: List[dict], tool_trace: List[dict], reason: str = "") -> str:
@@ -591,7 +592,8 @@ def run_agent(
     # Older turns left the window: replace the clipped digest with a model-written summary.
     # It is cached in the session and rebuilt only after several more turns drop out.
     dropped = fitted.get("dropped_messages") or 0
-    if dropped >= RECAP_MIN_DROPPED:
+    skip_recap = bool(fitted.get("summarized")) and dropped < RECAP_SKIP_IF_SUMMARIZED
+    if dropped >= RECAP_MIN_DROPPED and not skip_recap:
         recap = session.get("recap") or ""
         upto = session.get("recap_upto") or 0
         if upto > len(history):
@@ -624,6 +626,19 @@ def run_agent(
                 yield {"type": "recap", "text": recap, "upto": dropped}
         if recap and messages and messages[0].get("role") == "system":
             messages[0] = dict(messages[0], content=apply_history_summary(messages[0]["content"], recap))
+            used, source = measure_messages(messages, settings["base_url"])
+            if used > fitted["budget_tokens"]:
+                packed = compact_run_messages(
+                    messages,
+                    settings["context_window"],
+                    settings["max_tokens"],
+                    extra_tokens=extra_tokens,
+                    task_text=message_text(user_message),
+                    aggressive=True,
+                    base_url=settings["base_url"],
+                )
+                messages = packed["messages"]
+                fitted = {**fitted, **{k: packed[k] for k in packed if k != "messages"}}
 
     visible_parts: List[str] = []
     thinking_parts: List[str] = []
@@ -691,6 +706,7 @@ def run_agent(
             memory=memory,
             task_text=task_text,
             aggressive=aggressive,
+            base_url=settings.get("base_url") or "",
         )
         return packed
 
@@ -709,8 +725,24 @@ def run_agent(
             yield {"type": "stopped", **stopped, "tool_trace": tool_trace, "plan": plan, "cutoff": bool(pending_tasks(plan))}
             return
 
-        packed = compact_now(aggressive=False)
-        messages = packed["messages"]
+        memory_now = run_memory_text(task_text, tool_trace, visible_parts, plan)
+        cheap_used = cheap_messages(messages, extra_tokens if use_tools else 0)
+        skip_compact = (
+            round_index > 0
+            and cheap_used < int(fitted["budget_tokens"] * 0.6)
+            and memory_now == getattr(run, "_last_memory", None)
+        )
+        if skip_compact:
+            packed = {
+                "messages": messages,
+                "used_tokens": cheap_used,
+                "budget_tokens": fitted["budget_tokens"],
+                "context_window": settings["context_window"],
+            }
+        else:
+            packed = compact_now(aggressive=False)
+            messages = packed["messages"]
+            run._last_memory = memory_now
         yield {
             "type": "budget",
             "used_tokens": packed["used_tokens"],
@@ -744,7 +776,9 @@ def run_agent(
         media_retries = 0
         message_tool_calls = []
         stall_retries = 0
-        request_settings = {**settings, "reasoning_effort": "low"} if low_effort else settings
+        remaining = max(256, int(settings["context_window"]) - int(packed.get("used_tokens") or 0) - (extra_tokens if use_tools else 0) - 32)
+        send_max = min(int(settings["max_tokens"]), remaining)
+        request_settings = {**settings, "max_tokens": send_max, "reasoning_effort": "low" if low_effort or not settings.get("reasoning_effort") else settings.get("reasoning_effort")}
 
         while True:
             try:
@@ -957,7 +991,7 @@ def run_agent(
                 if show_plan or plan_updated:
                     yield {"type": "plan", "tasks": plan}
                 continue
-            if not plan_updated and len(tool_trace) < 3 and (visible or "").strip() and finish_reason != "length" and not incomplete_language(visible):
+            if not plan_updated and (visible or "").strip() and finish_reason != "length" and not incomplete_language(visible):
                 for task in plan:
                     if task.get("status") != "cancelled":
                         task["status"] = "done"
@@ -1192,8 +1226,8 @@ def run_agent(
             })
             media_kind = result.get("media_kind") if isinstance(result, dict) else None
             if call["name"] == "read_file" and media_kind in ("image", "video") and result.get("path"):
-                vision_on = detect_vision(settings)
-                video_on = detect_video(settings)
+                vision_on = bool(settings["vision_enabled"]) if "vision_enabled" in settings else detect_vision(settings)
+                video_on = bool(settings["video_enabled"]) if "video_enabled" in settings else detect_video(settings)
                 can_send = (media_kind == "image" and vision_on) or (media_kind == "video" and video_on)
                 if can_send:
                     record = media_record_from_path(result["path"])
@@ -1219,7 +1253,11 @@ def run_agent(
                 if extra not in system_text:
                     messages[0] = dict(messages[0], content=system_text + marker + extra)
         if media_records:
-            media_message = tool_media_message(media_records, detect_vision(settings), detect_video(settings))
+            media_message = tool_media_message(
+                media_records,
+                bool(settings["vision_enabled"]) if "vision_enabled" in settings else detect_vision(settings),
+                bool(settings["video_enabled"]) if "video_enabled" in settings else detect_video(settings),
+            )
             if media_message:
                 messages.append(media_message)
         packed = compact_now(aggressive=False)
@@ -1236,11 +1274,13 @@ def run_agent(
         }
 
     response_text = "\n\n".join(part for part in visible_parts if part).strip()
-    unfinished = bool(pending_tasks(plan) and (plan_updated or len(tool_trace) >= 3 or not response_text))
+    unfinished = bool(pending_tasks(plan) and (plan_updated or not response_text))
     needs_wrap = (not response_text) or unfinished or looping or cut_reply or (
         bool(tool_trace) and round_index >= max_rounds - 1 and finish_reason == "length"
     )
-    wrap_passes = 3 if needs_wrap else 0
+    wrap_passes = 1 if needs_wrap else 0
+    if needs_wrap and (cut_reply or finish_reason == "length"):
+        wrap_passes = 2
     use_tools = False
     while wrap_passes and not run.cancel.is_set():
         wrap_passes -= 1
@@ -1263,9 +1303,10 @@ def run_agent(
         try:
             quiet_since = time.monotonic()
             tokens_started = False
-            for chunk in _watch_completion(client, settings, messages, False, run.cancel):
+            wrap_settings = dict(settings, reasoning_effort=settings.get("reasoning_effort") or "low")
+            for chunk in _watch_completion(client, wrap_settings, messages, False, run.cancel):
                 if chunk is HEARTBEAT:
-                    yield _model_wait_status(int(time.monotonic() - quiet_since), tokens_started, settings)
+                    yield _model_wait_status(int(time.monotonic() - quiet_since), tokens_started, wrap_settings)
                     continue
                 if _chunk_has_output(chunk):
                     tokens_started = True
@@ -1311,7 +1352,7 @@ def run_agent(
 
     response_text = "\n\n".join(part for part in visible_parts if part).strip()
     thinking_text = "\n\n".join(part for part in thinking_parts if part).strip()
-    unfinished = bool(pending_tasks(plan) and (plan_updated or len(tool_trace) >= 3 or not response_text or incomplete_language(response_text)))
+    unfinished = bool(pending_tasks(plan) and (plan_updated or not response_text or incomplete_language(response_text)))
     if has_open_fence(response_text):
         unfinished = True
         response_text += "\n```"

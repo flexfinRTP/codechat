@@ -560,21 +560,24 @@ class LocalServerMatchTests(unittest.TestCase):
                 if sidecar.is_file():
                     shutil.copy2(sidecar, Path(str(copy_path) + suffix))
             db = ConversationDatabase(str(copy_path))
-            with db.get_connection() as conn:
-                tables = {
-                    row[0]
-                    for row in conn.execute(
-                        "SELECT name FROM sqlite_master WHERE type='table'"
-                    )
-                }
-                self.assertIn("conversations", tables)
-                self.assertIn("private_workspace_paths", tables)
-                row = conn.execute(
-                    "SELECT id, metadata FROM conversations WHERE is_deleted = 0 LIMIT 1"
-                ).fetchone()
-            if row is not None:
-                mode = db.conversation_mode(int(row["id"]))
-                self.assertIn(mode, ("private", "connected"))
+            try:
+                with db.get_connection() as conn:
+                    tables = {
+                        row[0]
+                        for row in conn.execute(
+                            "SELECT name FROM sqlite_master WHERE type='table'"
+                        )
+                    }
+                    self.assertIn("conversations", tables)
+                    self.assertIn("private_workspace_paths", tables)
+                    row = conn.execute(
+                        "SELECT id, metadata FROM conversations WHERE is_deleted = 0 LIMIT 1"
+                    ).fetchone()
+                if row is not None:
+                    mode = db.conversation_mode(int(row["id"]))
+                    self.assertIn(mode, ("private", "connected"))
+            finally:
+                db.close()
 
 
 class StubScanTests(unittest.TestCase):

@@ -1,7 +1,10 @@
+import atexit
 import os
 import sqlite3
+import threading
 from datetime import datetime
 import json
+from types import SimpleNamespace
 from typing import List, Dict, Any, Optional, Union
 from contextlib import contextmanager
 import logging
@@ -20,26 +23,94 @@ class ConversationDatabase:
         """
         self.db_path = db_path
         self.logger = logging.getLogger(__name__)
+        self._local = threading.local()
+        self._pool_lock = threading.Lock()
+        self._connections: List[sqlite3.Connection] = []
+        self._closed = False
+        atexit.register(self.close)
         self._initialize_database()
+
+    def _configure_connection(self, conn: sqlite3.Connection) -> None:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=30000")
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("PRAGMA synchronous=NORMAL")
+
+    def _open_connection(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path, timeout=30, check_same_thread=False)
+        self._configure_connection(conn)
+        with self._pool_lock:
+            self._connections.append(conn)
+        return conn
+
+    def _thread_state(self):
+        state = getattr(self._local, "state", None)
+        if state is None:
+            state = SimpleNamespace(conn=None, depth=0, lock=threading.RLock())
+            self._local.state = state
+        return state
+
+    def _thread_connection(self) -> sqlite3.Connection:
+        if self._closed:
+            self._closed = False
+        state = self._thread_state()
+        conn = state.conn
+        if conn is None:
+            conn = self._open_connection()
+            state.conn = conn
+            return conn
+        try:
+            conn.execute("SELECT 1")
+        except sqlite3.Error:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+            with self._pool_lock:
+                if conn in self._connections:
+                    self._connections.remove(conn)
+            conn = self._open_connection()
+            state.conn = conn
+        return conn
+
+    def close(self) -> None:
+        """Close reused SQLite connections. Safe to call more than once."""
+        with self._pool_lock:
+            connections = list(self._connections)
+            self._connections.clear()
+            self._closed = True
+        for conn in connections:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+        self._local = threading.local()
 
     @contextmanager
     def get_connection(self):
         """
-        Context manager for database connections with automatic commit/rollback
+        Context manager for database connections with automatic commit/rollback.
+        Connections are reused per thread and stay open until close().
         """
-        conn = sqlite3.connect(self.db_path, timeout=30)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA busy_timeout=30000")
-        try:
-            yield conn
-            conn.commit()
-        except Exception as e:
-            conn.rollback()
-            self.logger.error(f"Database error: {str(e)}")
-            raise
-        finally:
-            conn.close()
+        state = self._thread_state()
+        with state.lock:
+            conn = self._thread_connection()
+            state.depth += 1
+            try:
+                yield conn
+                if state.depth == 1:
+                    conn.commit()
+            except Exception as e:
+                if state.depth == 1:
+                    try:
+                        conn.rollback()
+                    except sqlite3.Error:
+                        pass
+                self.logger.error(f"Database error: {str(e)}")
+                raise
+            finally:
+                state.depth -= 1
 
     def _safe_add_column(self, cursor, table_name: str, column_name: str, column_type: str, default_value: str = 'NULL'):
         """
@@ -694,6 +765,43 @@ class ConversationDatabase:
                 return [dict(row) for row in cursor.fetchall()]
         except Exception as e:
             self.logger.error(f"Failed to get project contexts: {str(e)}")
+            raise
+
+    def list_project_context_paths(self, conversation_id: int) -> List[str]:
+        try:
+            with self.get_connection() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT file_path FROM project_contexts
+                    WHERE conversation_id = ?
+                    """,
+                    (conversation_id,),
+                ).fetchall()
+                return [row["file_path"] for row in rows]
+        except Exception as e:
+            self.logger.error(f"Failed to list project context paths: {str(e)}")
+            raise
+
+    def get_project_contexts_for_paths(self, conversation_id: int, file_paths: List[str]) -> List[Dict]:
+        paths = [str(path) for path in file_paths if path]
+        if not paths:
+            return []
+        try:
+            with self.get_connection() as conn:
+                placeholders = ",".join("?" for _ in paths)
+                rows = conn.execute(
+                    f"""
+                    SELECT file_path, file_content, file_type,
+                           last_updated, metadata
+                    FROM project_contexts
+                    WHERE conversation_id = ?
+                      AND file_path IN ({placeholders})
+                    """,
+                    (conversation_id, *paths),
+                ).fetchall()
+                return [dict(row) for row in rows]
+        except Exception as e:
+            self.logger.error(f"Failed to get project contexts for paths: {str(e)}")
             raise
 
     def get_code_artifacts(self, conversation_id: int) -> List[Dict]:

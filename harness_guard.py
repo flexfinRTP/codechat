@@ -13,7 +13,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 FIRST_TOKEN_TIMEOUT = float(os.getenv("LLM_FIRST_TOKEN_TIMEOUT", "300"))
 STREAM_IDLE_TIMEOUT = float(os.getenv("LLM_STREAM_IDLE_TIMEOUT", "180"))
 HEARTBEAT_SECONDS = 5.0
-PREFILL_HEARTBEAT_SECONDS = 1.0
+PREFILL_HEARTBEAT_SECONDS = 2.0
 LOOP_WARN = 3
 LOOP_STOP = 5
 
@@ -76,9 +76,15 @@ def watch_stream(
     last = beat = time.monotonic()
     limit = first_timeout
     got_token = False
+    first_prefill_pending = prefill_heartbeat is not None
     try:
         while not cancel.is_set():
             interval = heartbeat if got_token else first_beat
+            if first_prefill_pending and not got_token:
+                first_prefill_pending = False
+                beat = time.monotonic()
+                yield HEARTBEAT
+                continue
             try:
                 kind, value = inbox.get(timeout=min(0.25, interval))
             except queue.Empty:
@@ -336,8 +342,21 @@ def last_work_digest(messages: List[dict], limit: int = 10) -> str:
             target = args.get("path") or args.get("command") or args.get("query") or result.get("path") or ""
             status = "ok" if result.get("ok", True) else f"failed: {str(result.get('error'))[:80]}"
             pending = " (pending user approval)" if result.get("pending") else ""
-            lines.append(f"- {name} {str(target)[:120]}: {status}{pending}")
+            snippet = ""
+            if name in {"read_file", "search"} and result.get("ok", True):
+                snippet = str(result.get("content") or "")
+                if not snippet and result.get("matches"):
+                    snippet = "; ".join(
+                        f"{match.get('path')}:{match.get('line')}" for match in (result.get("matches") or [])[:6]
+                    )
+            elif name == "run_command":
+                snippet = str(result.get("stdout") or result.get("stderr") or result.get("output") or "")
+            snippet = re.sub(r"\s+", " ", snippet).strip()[:180]
+            line = f"- {name} {str(target)[:120]}: {status}{pending}"
+            if snippet:
+                line += f" | {snippet}"
+            lines.append(line)
         if not lines:
             return ""
-        return "Tool work from your previous turn (read_file again if you need contents):\n" + "\n".join(lines)
-    return ""
+        digest = "Tool work from your previous turn (snippets below; re-read only if you need the rest):\n" + "\n".join(lines)
+        return digest[:2000]

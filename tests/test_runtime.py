@@ -47,8 +47,9 @@ class RuntimeControlTests(unittest.TestCase):
         )
 
     def test_clamp_max_tokens_stays_inside_window(self):
-        self.assertEqual(clamp_max_tokens(8192, 4096), 2048)
+        self.assertEqual(clamp_max_tokens(8192, 4096), 3584)
         self.assertEqual(clamp_max_tokens(1024, 16384), 1024)
+        self.assertEqual(clamp_max_tokens(20000, 16384), 15872)
 
     def test_normalize_model_accepts_local_ids(self):
         self.assertEqual(normalize_model("ornith-uncensored"), "ornith-uncensored")
@@ -65,10 +66,25 @@ class RuntimeControlTests(unittest.TestCase):
         self.assertIn("--offline", args)
         self.assertEqual(args[args.index("--host") + 1], "127.0.0.1")
         self.assertNotIn("--n-cpu-moe", args)
+        self._assert_speed_flags(args)
         if any(str(item).endswith("mmproj-Ornith-1.5-9B-BF16.gguf") for item in args):
             self.assertIn("--mmproj", args)
             self.assertIn("--no-mmproj-offload", args)
             self.assertIn("--image-min-tokens", args)
+
+    def _assert_speed_flags(self, args):
+        self.assertEqual(args[args.index("-ngl") + 1], "99")
+        self.assertEqual(args[args.index("-fa") + 1], "on")
+        self.assertEqual(args[args.index("-ctk") + 1], "q8_0")
+        self.assertEqual(args[args.index("-ctv") + 1], "q8_0")
+        t_index = args.index("-t")
+        self.assertEqual(
+            args[t_index:t_index + 14],
+            ["-t", "16", "-tb", "16", "-b", "2048", "-ub", "512", "-np", "1", "--cache-reuse", "256", "--cache-ram", "8192"],
+        )
+        self.assertEqual(args[args.index("-ub") + 1], "512")
+        self.assertIn("--jinja", args)
+        self.assertIn("--reasoning", args)
 
     def test_qwen4_launch_keeps_moe_offload(self):
         args = launch_args(16384, "unbound-v2")
@@ -76,6 +92,7 @@ class RuntimeControlTests(unittest.TestCase):
         self.assertIn("unbound-v2", args)
         self.assertIn("--reasoning", args)
         self.assertIn("--reasoning-format", args)
+        self._assert_speed_flags(args)
 
     def test_sync_cline_registers_both_local_models(self):
         import json
@@ -98,6 +115,30 @@ class RuntimeControlTests(unittest.TestCase):
             providers["providers"]["openai-compatible"]["settings"]["baseUrl"],
             "http://127.0.0.1:8080/v1",
         )
+
+    def test_detect_vision_and_video_share_one_props_within_ttl(self):
+        from unittest.mock import Mock, patch
+
+        from runtime_control import detect_video, detect_vision, invalidate_runtime_caches
+
+        settings = {
+            "vision_mode": "auto",
+            "base_url": "http://127.0.0.1:8080/v1",
+        }
+        response = Mock()
+        response.ok = True
+        response.json.return_value = {
+            "n_ctx": 16384,
+            "modalities": {"vision": True, "video": True, "audio": False},
+        }
+        invalidate_runtime_caches()
+        with patch("runtime_control._http_get", return_value=response) as getter:
+            self.assertTrue(detect_vision(settings))
+            self.assertTrue(detect_video(settings))
+            self.assertEqual(getter.call_count, 1)
+            props_url = getter.call_args[0][0]
+            self.assertTrue(str(props_url).endswith("/props"))
+        invalidate_runtime_caches()
 
     def test_runtime_status_reports_reload_flag(self):
         self.assertFalse(is_reloading())

@@ -127,14 +127,8 @@ def log_request(event: Dict[str, Any]) -> None:
 
 
 def message_blob(message: Dict[str, Any]) -> str:
-    parts = [message_text(message)]
-    if message.get("tool_calls"):
-        parts.append(json.dumps(message.get("tool_calls"), ensure_ascii=False))
-    if message.get("tool_call_id"):
-        parts.append(str(message.get("tool_call_id")))
-    if message.get("name"):
-        parts.append(str(message.get("name")))
-    return "\n".join(part for part in parts if part)
+    from tokens import message_blob as unified_blob
+    return unified_blob(message)
 
 
 def media_parts(message: Dict[str, Any]) -> List[dict]:

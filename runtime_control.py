@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
+import socket
 import subprocess
 import threading
 import time
 from collections.abc import Mapping
+from ctypes import wintypes
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
@@ -52,6 +55,12 @@ _reload_lock = threading.Lock()
 _reloading = False
 _offline_support: Optional[bool] = None
 _offline_lock = threading.Lock()
+_http_local = threading.local()
+_props_lock = threading.Lock()
+_props_cache: Dict[Tuple[Any, ...], Tuple[float, Optional[Dict[str, Any]]]] = {}
+_PROPS_TTL_SEC = 2.0
+_MODALITY_TTL_SEC = 10.0
+_EMPTY_MODALITIES = {"vision": False, "video": False, "audio": False}
 
 
 def llama_host() -> str:
@@ -151,7 +160,7 @@ def moe_for_context(context_window: int) -> int:
 
 
 def clamp_max_tokens(max_tokens: int, context_window: int) -> int:
-    ceiling = max(256, context_window // 2)
+    ceiling = max(256, int(context_window) - 512)
     return max(1, min(int(max_tokens), ceiling))
 
 
@@ -218,6 +227,15 @@ def extract_n_ctx(payload: Dict[str, Any]) -> Optional[int]:
     return None
 
 
+def _probe_session() -> requests.Session:
+    session = getattr(_http_local, "session", None)
+    if session is None:
+        session = requests.Session()
+        session.trust_env = False
+        _http_local.session = session
+    return session
+
+
 def _http_get(url: str, timeout: float, policy=None):
     from netguard import check_url
     from policy import ChatPolicy, MODE_PRIVATE
@@ -232,25 +250,120 @@ def _http_get(url: str, timeout: float, policy=None):
         from policy import PolicyError
         raise PolicyError("Private policy allows loopback URLs only")
     pinned, host_header = pin_url(url, expected)
-    session = requests.Session()
-    session.trust_env = False
+    return _probe_session().get(pinned, timeout=timeout, headers={"Host": host_header})
+
+
+def _policy_cache_key(policy) -> Tuple[Any, ...]:
+    if policy is None:
+        return ("private", False, True)
+    return (
+        getattr(policy, "mode", None),
+        bool(getattr(policy, "local_only_install", False)),
+        bool(getattr(policy, "is_private", True)),
+    )
+
+
+def _props_cache_key(base_url: str, policy=None) -> Tuple[Any, ...]:
+    return (server_root(base_url),) + _policy_cache_key(policy)
+
+
+_slots_lock = threading.Lock()
+_slots_cache: Dict[Tuple[Any, ...], Tuple[float, Optional[List[dict]]]] = {}
+_SLOTS_TTL_SEC = 0.25
+
+
+def invalidate_slots_cache() -> None:
+    with _slots_lock:
+        _slots_cache.clear()
+
+
+def invalidate_runtime_caches() -> None:
+    with _props_lock:
+        _props_cache.clear()
+    invalidate_slots_cache()
+
+
+def read_slots(
+    base_url: str,
+    timeout: float = 0.6,
+    policy=None,
+    ttl: float = _SLOTS_TTL_SEC,
+) -> Optional[List[dict]]:
+    key = (server_root(base_url),) + _policy_cache_key(policy)
+    now = time.monotonic()
+    if ttl > 0:
+        with _slots_lock:
+            cached = _slots_cache.get(key)
+            if cached is not None:
+                fetched_at, payload = cached
+                if now - fetched_at <= ttl:
+                    return payload
+    records: Optional[List[dict]] = None
     try:
-        return session.get(pinned, timeout=timeout, headers={"Host": host_header})
-    finally:
-        session.close()
+        response = _http_get(f"{server_root(base_url)}/slots", timeout=timeout, policy=policy)
+        if response.ok:
+            payload = response.json()
+            if isinstance(payload, list):
+                records = [item for item in payload if isinstance(item, dict)]
+            elif isinstance(payload, dict):
+                for field in ("slots", "value"):
+                    rows = payload.get(field)
+                    if isinstance(rows, list):
+                        records = [item for item in rows if isinstance(item, dict)]
+                        break
+    except (requests.RequestException, ValueError, TypeError, OSError):
+        records = None
+    except Exception as exc:
+        from policy import PolicyError
+        if not isinstance(exc, PolicyError):
+            raise
+        records = None
+    with _slots_lock:
+        _slots_cache[key] = (time.monotonic(), records)
+    return records
 
 
-def read_server_context(base_url: str, timeout: float = 3.0, policy=None) -> Optional[int]:
+def read_props(
+    base_url: str,
+    timeout: float = 3.0,
+    policy=None,
+    ttl: float = _PROPS_TTL_SEC,
+    use_cache: bool = True,
+) -> Optional[Dict[str, Any]]:
+    key = _props_cache_key(base_url, policy)
+    now = time.monotonic()
+    if use_cache and ttl > 0:
+        with _props_lock:
+            cached = _props_cache.get(key)
+            if cached is not None:
+                fetched_at, payload = cached
+                if now - fetched_at <= ttl and isinstance(payload, dict):
+                    return payload
     try:
         response = _http_get(f"{server_root(base_url)}/props", timeout=timeout, policy=policy)
         if not response.ok:
             return None
         payload = response.json()
-        if isinstance(payload, dict):
-            return extract_n_ctx(payload)
+        if not isinstance(payload, dict):
+            return None
     except (requests.RequestException, ValueError, TypeError):
         return None
-    return None
+    if use_cache:
+        with _props_lock:
+            _props_cache[key] = (time.monotonic(), payload)
+    return payload
+
+
+def read_server_context(
+    base_url: str,
+    timeout: float = 3.0,
+    policy=None,
+    use_cache: bool = True,
+) -> Optional[int]:
+    payload = read_props(base_url, timeout=timeout, policy=policy, ttl=_PROPS_TTL_SEC, use_cache=use_cache)
+    if payload is None:
+        return None
+    return extract_n_ctx(payload)
 
 
 def detect_vision(settings: Dict[str, Any]) -> bool:
@@ -268,23 +381,29 @@ def detect_video(settings: Dict[str, Any]) -> bool:
     return read_modalities(settings["base_url"], policy=settings.get("_policy"))["video"]
 
 
-def read_modalities(base_url: str, timeout: float = 3.0, policy=None) -> Dict[str, bool]:
-    empty = {"vision": False, "video": False, "audio": False}
-    try:
-        response = _http_get(f"{server_root(base_url)}/props", timeout=timeout, policy=policy)
-        if not response.ok:
-            return empty
-        payload = response.json()
-        modalities = payload.get("modalities") if isinstance(payload, dict) else None
-        if not isinstance(modalities, dict):
-            return empty
-        return {
-            "vision": bool(modalities.get("vision")),
-            "video": bool(modalities.get("video")),
-            "audio": bool(modalities.get("audio")),
-        }
-    except (requests.RequestException, ValueError, TypeError):
+def _modalities_from_props(payload: Optional[Dict[str, Any]]) -> Dict[str, bool]:
+    empty = dict(_EMPTY_MODALITIES)
+    if not isinstance(payload, dict):
         return empty
+    modalities = payload.get("modalities")
+    if not isinstance(modalities, dict):
+        return empty
+    return {
+        "vision": bool(modalities.get("vision")),
+        "video": bool(modalities.get("video")),
+        "audio": bool(modalities.get("audio")),
+    }
+
+
+def read_modalities(base_url: str, timeout: float = 3.0, policy=None) -> Dict[str, bool]:
+    payload = read_props(
+        base_url,
+        timeout=timeout,
+        policy=policy,
+        ttl=_MODALITY_TTL_SEC,
+        use_cache=True,
+    )
+    return _modalities_from_props(payload)
 
 
 def read_server_model(base_url: str, timeout: float = 3.0, policy=None) -> Optional[str]:
@@ -384,33 +503,200 @@ def _port_from_base_url(base_url: str) -> int:
     return 443 if parsed.scheme == "https" else 80
 
 
+_AF_INET = 2
+_AF_INET6 = 23
+_TCP_TABLE_OWNER_PID_LISTENER = 3
+_MIB_TCP_STATE_LISTEN = 2
+_ERROR_INSUFFICIENT_BUFFER = 122
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_PROCESS_QUERY_INFORMATION = 0x0400
+_PROCESS_VM_READ = 0x0010
+
+
+class _MIB_TCPROW_OWNER_PID(ctypes.Structure):
+    _fields_ = [
+        ("dwState", wintypes.DWORD),
+        ("dwLocalAddr", wintypes.DWORD),
+        ("dwLocalPort", wintypes.DWORD),
+        ("dwRemoteAddr", wintypes.DWORD),
+        ("dwRemotePort", wintypes.DWORD),
+        ("dwOwningPid", wintypes.DWORD),
+    ]
+
+
+class _MIB_TCP6ROW_OWNER_PID(ctypes.Structure):
+    _fields_ = [
+        ("ucLocalAddr", ctypes.c_ubyte * 16),
+        ("dwLocalScopeId", wintypes.DWORD),
+        ("dwLocalPort", wintypes.DWORD),
+        ("ucRemoteAddr", ctypes.c_ubyte * 16),
+        ("dwRemoteScopeId", wintypes.DWORD),
+        ("dwRemotePort", wintypes.DWORD),
+        ("dwState", wintypes.DWORD),
+        ("dwOwningPid", wintypes.DWORD),
+    ]
+
+
+def _tcp_port(raw: int) -> int:
+    return socket.ntohs(int(raw) & 0xFFFF)
+
+
+def _extended_tcp_listener_pids(port: int, family: int) -> List[int]:
+    iphlpapi = ctypes.WinDLL("iphlpapi")
+    get_table = iphlpapi.GetExtendedTcpTable
+    get_table.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(wintypes.DWORD),
+        wintypes.BOOL,
+        wintypes.ULONG,
+        ctypes.c_int,
+        wintypes.ULONG,
+    ]
+    get_table.restype = wintypes.DWORD
+    size = wintypes.DWORD(0)
+    result = get_table(None, ctypes.byref(size), True, family, _TCP_TABLE_OWNER_PID_LISTENER, 0)
+    if result not in (0, _ERROR_INSUFFICIENT_BUFFER) or size.value == 0:
+        if result == 0:
+            return []
+        raise OSError(f"GetExtendedTcpTable size query failed: {result}")
+    buf = ctypes.create_string_buffer(size.value)
+    result = get_table(buf, ctypes.byref(size), True, family, _TCP_TABLE_OWNER_PID_LISTENER, 0)
+    if result != 0:
+        raise OSError(f"GetExtendedTcpTable failed: {result}")
+    count = ctypes.cast(buf, ctypes.POINTER(wintypes.DWORD)).contents.value
+    pids: List[int] = []
+    offset = ctypes.sizeof(wintypes.DWORD)
+    if family == _AF_INET6:
+        row_type = _MIB_TCP6ROW_OWNER_PID
+    else:
+        row_type = _MIB_TCPROW_OWNER_PID
+    row_size = ctypes.sizeof(row_type)
+    for index in range(int(count)):
+        row = row_type.from_buffer_copy(buf, offset + index * row_size)
+        if int(row.dwState) != _MIB_TCP_STATE_LISTEN:
+            continue
+        if _tcp_port(row.dwLocalPort) != int(port):
+            continue
+        pid = int(row.dwOwningPid)
+        if pid > 0:
+            pids.append(pid)
+    return pids
+
+
+def _listener_pids_netstat(port: int) -> List[int]:
+    completed = subprocess.run(
+        ["netstat", "-ano", "-p", "tcp"],
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    wanted = int(port)
+    pids: List[int] = []
+    seen = set()
+    for line in (completed.stdout or "").splitlines():
+        parts = line.split()
+        if len(parts) < 5:
+            continue
+        if parts[0].upper() != "TCP":
+            continue
+        if parts[3].upper() != "LISTENING":
+            continue
+        local = parts[1]
+        if local.startswith("["):
+            close = local.rfind("]:")
+            if close < 0:
+                continue
+            port_text = local[close + 2 :]
+        else:
+            colon = local.rfind(":")
+            if colon < 0:
+                continue
+            port_text = local[colon + 1 :]
+        if not port_text.isdigit() or int(port_text) != wanted:
+            continue
+        pid_text = parts[-1]
+        if pid_text.isdigit():
+            pid = int(pid_text)
+            if pid not in seen:
+                seen.add(pid)
+                pids.append(pid)
+    return pids
+
+
+def _listener_pids_windows(port: int) -> List[int]:
+    try:
+        found = []
+        seen = set()
+        for family in (_AF_INET, _AF_INET6):
+            for pid in _extended_tcp_listener_pids(port, family):
+                if pid not in seen:
+                    seen.add(pid)
+                    found.append(pid)
+        return found
+    except (AttributeError, OSError, ValueError, ctypes.ArgumentError):
+        return _listener_pids_netstat(port)
+
+
 def _listener_pids(port: int) -> List[int]:
     if os.name == "nt":
-        command = (
-            f"(Get-NetTCPConnection -LocalPort {int(port)} -State Listen "
-            "-ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique)"
-        )
-        completed = subprocess.run(
-            ["powershell", "-NoProfile", "-Command", command],
-            capture_output=True,
-            text=True,
-            timeout=20,
-        )
-        lines = (completed.stdout or "").splitlines()
-    else:
-        completed = subprocess.run(
-            ["lsof", "-ti", f"tcp:{int(port)}", "-sTCP:LISTEN"],
-            capture_output=True,
-            text=True,
-            timeout=20,
-        )
-        lines = (completed.stdout or "").splitlines()
+        return _listener_pids_windows(port)
+    completed = subprocess.run(
+        ["lsof", "-ti", f"tcp:{int(port)}", "-sTCP:LISTEN"],
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
     pids = []
-    for line in lines:
+    for line in (completed.stdout or "").splitlines():
         line = line.strip()
         if line.isdigit():
             pids.append(int(line))
     return pids
+
+
+def _process_path_windows(pid: int) -> str:
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+    if handle:
+        try:
+            size = wintypes.DWORD(32768)
+            buf = ctypes.create_unicode_buffer(size.value)
+            if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                return buf.value
+        finally:
+            kernel32.CloseHandle(handle)
+    handle = kernel32.OpenProcess(_PROCESS_QUERY_INFORMATION | _PROCESS_VM_READ, False, int(pid))
+    if not handle:
+        return ""
+    try:
+        psapi = ctypes.WinDLL("psapi", use_last_error=True)
+        psapi.GetModuleFileNameExW.argtypes = [
+            wintypes.HANDLE,
+            wintypes.HMODULE,
+            wintypes.LPWSTR,
+            wintypes.DWORD,
+        ]
+        psapi.GetModuleFileNameExW.restype = wintypes.DWORD
+        buf = ctypes.create_unicode_buffer(32768)
+        written = psapi.GetModuleFileNameExW(handle, None, buf, 32768)
+        if written:
+            return buf.value
+    except (AttributeError, OSError, ValueError):
+        return ""
+    finally:
+        kernel32.CloseHandle(handle)
+    return ""
 
 
 def _process_path(pid: int) -> str:
@@ -425,16 +711,14 @@ def _process_path(pid: int) -> str:
             timeout=15,
         )
         return (completed.stdout or "").strip()
-    completed = subprocess.run(
-        ["powershell", "-NoProfile", "-Command", f"(Get-Process -Id {int(pid)} -ErrorAction SilentlyContinue).Path"],
-        capture_output=True,
-        text=True,
-        timeout=15,
-    )
-    return (completed.stdout or "").strip()
+    try:
+        return _process_path_windows(pid)
+    except (AttributeError, OSError, ValueError):
+        return ""
 
 
 def stop_llama_server(base_url: str) -> None:
+    invalidate_runtime_caches()
     port = _port_from_base_url(base_url)
     for pid in _listener_pids(port):
         path = _process_path(pid).lower()
@@ -450,10 +734,12 @@ def stop_llama_server(base_url: str) -> None:
         else:
             os.kill(pid, 15)
     deadline = time.time() + 20
+    poll = 0.15 if os.name == "nt" else 0.4
     while time.time() < deadline:
         if not _listener_pids(port):
+            invalidate_runtime_caches()
             return
-        time.sleep(0.4)
+        time.sleep(poll)
     raise RuntimeError(f"llama-server did not release port {port}")
 
 
@@ -500,6 +786,12 @@ def launch_args(context_window: int, model_id: str) -> List[str]:
         "-ctv", "q8_0",
         "-c", str(context_window),
         "-t", "16",
+        "-tb", "16",
+        "-b", "2048",
+        "-ub", "512",
+        "-np", "1",
+        "--cache-reuse", "256",
+        "--cache-ram", "8192",
         "--jinja",
     ])
     mmproj = spec.get("mmproj")
@@ -541,6 +833,7 @@ def _launch_env() -> Dict[str, str]:
 
 
 def start_llama_server(context_window: int, model_id: Optional[str] = None) -> None:
+    invalidate_runtime_caches()
     selected = normalize_model(model_id or read_runtime()["model_id"])
     spec = model_spec(selected)
     if not SERVER_EXE.is_file():
@@ -576,7 +869,7 @@ def wait_for_ready(base_url: str, context_window: int, model_id: str, timeout_se
     alias = model_spec(model_id)["alias"]
     deadline = time.time() + timeout_sec
     while time.time() < deadline:
-        loaded = read_server_context(base_url, timeout=2.0)
+        loaded = read_server_context(base_url, timeout=2.0, use_cache=False)
         served = read_server_model(base_url, timeout=2.0)
         if loaded == context_window and served == alias:
             return loaded
@@ -733,10 +1026,11 @@ def sync_cline(context_window: int, max_tokens: int, model_id: Optional[str] = N
 
 
 def _reload(base_url: str, context_window: int, model_id: str, max_tokens: int) -> Dict[str, Any]:
+    invalidate_runtime_caches()
     context_window = normalize_context(context_window)
     model_id = normalize_model(model_id)
     alias = model_spec(model_id)["alias"]
-    loaded = read_server_context(base_url)
+    loaded = read_server_context(base_url, use_cache=False)
     served = read_server_model(base_url)
     needs_reload = loaded != context_window or served != alias
     if needs_reload:
@@ -791,11 +1085,12 @@ def apply_model(base_url: str, model_id: str, context_window: int, max_tokens: i
 
 
 def runtime_status(base_url: str, saved_context: int, policy=None) -> Dict[str, Any]:
-    loaded = read_server_context(base_url, policy=policy)
+    props = read_props(base_url, policy=policy, ttl=_PROPS_TTL_SEC)
+    loaded = extract_n_ctx(props) if props is not None else None
     runtime = read_runtime()
     spec = model_spec(runtime["model_id"])
     served = read_server_model(base_url, policy=policy) if loaded is not None else None
-    modalities = read_modalities(base_url, policy=policy) if loaded is not None else {"vision": False, "video": False, "audio": False}
+    modalities = _modalities_from_props(props) if loaded is not None else dict(_EMPTY_MODALITIES)
     return {
         "context_window": saved_context,
         "server_context": loaded,

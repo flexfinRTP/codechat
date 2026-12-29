@@ -184,6 +184,17 @@ class LocalServerVerifyTests(unittest.TestCase):
         self.assertIn("--offline", args)
         self.assertNotIn("-hf", args)
         self.assertNotIn("--model-url", args)
+        t_index = args.index("-t")
+        self.assertEqual(
+            args[t_index:t_index + 14],
+            ["-t", "16", "-tb", "16", "-b", "2048", "-ub", "512", "-np", "1", "--cache-reuse", "256", "--cache-ram", "8192"],
+        )
+        self.assertEqual(args[args.index("-ub") + 1], "512")
+        self.assertIn("--jinja", args)
+        self.assertEqual(args[args.index("-ngl") + 1], "99")
+        self.assertEqual(args[args.index("-fa") + 1], "on")
+        self.assertEqual(args[args.index("-ctk") + 1], "q8_0")
+        self.assertEqual(args[args.index("-ctv") + 1], "q8_0")
 
     def test_verify_local_server_accepts_catalog_file(self):
         with tempfile.TemporaryDirectory() as tmp:

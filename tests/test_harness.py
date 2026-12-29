@@ -243,7 +243,9 @@ class AgentContinueTests(unittest.TestCase):
         text = cutoff_summary(plan, [{"name": "search", "result": {"ok": True, "path": "app.py"}}])
         self.assertIn("continue", text.lower())
         self.assertIn("build the app", text)
-        self.assertTrue(should_keep_going("stop", "partial code", plan, [{"name": "search"}, {"name": "read_file"}, {"name": "search"}], False))
+        self.assertFalse(should_keep_going("stop", "partial code", plan, [{"name": "search"}, {"name": "read_file"}, {"name": "search"}], False))
+        self.assertTrue(should_keep_going("stop", "partial code", plan, [{"name": "search"}], True))
+        self.assertTrue(should_keep_going("length", "partial code", plan, [], False))
 
     def test_reasoning_content_streams_as_thinking(self):
         chunk = _Chunk("Hello", "stop")
@@ -327,11 +329,14 @@ class SessionMemoryTests(unittest.TestCase):
     def test_conversation_metadata_round_trip(self):
         with tempfile.TemporaryDirectory() as tmp:
             db = ConversationDatabase(str(Path(tmp) / "session.db"))
-            conv_id = db.create_conversation("Long chat")
-            saved = db.update_conversation_metadata(conv_id, {"session": {"goal": "Keep going", "plan": [{"id": "1", "title": "Finish API", "status": "pending"}]}})
-            loaded = db.get_conversation_metadata(conv_id)
-            self.assertEqual(loaded["session"]["goal"], "Keep going")
-            self.assertEqual(saved["session"]["plan"][0]["title"], "Finish API")
+            try:
+                conv_id = db.create_conversation("Long chat")
+                saved = db.update_conversation_metadata(conv_id, {"session": {"goal": "Keep going", "plan": [{"id": "1", "title": "Finish API", "status": "pending"}]}})
+                loaded = db.get_conversation_metadata(conv_id)
+                self.assertEqual(loaded["session"]["goal"], "Keep going")
+                self.assertEqual(saved["session"]["plan"][0]["title"], "Finish API")
+            finally:
+                db.close()
 
 
 class ToolAndTerminalTests(unittest.TestCase):
@@ -445,21 +450,24 @@ class SettingsAndCheckpointTests(unittest.TestCase):
     def test_settings_round_trip_and_checkpoint_restore_payload(self):
         with tempfile.TemporaryDirectory() as tmp:
             db = ConversationDatabase(str(Path(tmp) / "test.db"))
-            store = SettingsStore(db)
-            saved = store.save({"temperature": 0.2, "context_window": 8192, "model": "local-model"})
-            self.assertEqual(saved["temperature"], 0.2)
-            self.assertEqual(saved["context_window"], 8192)
-            self.assertEqual(saved["model"], "local-model")
+            try:
+                store = SettingsStore(db)
+                saved = store.save({"temperature": 0.2, "context_window": 8192, "model": "local-model"})
+                self.assertEqual(saved["temperature"], 0.2)
+                self.assertEqual(saved["context_window"], 8192)
+                self.assertEqual(saved["model"], "local-model")
 
-            harness = HarnessDatabase(db)
-            change = harness.stage_change(1, str(Path(tmp) / "a.txt"), "old\n", "new\n")
-            self.assertEqual(change["status"], "pending")
-            checkpoint_id = harness.add_checkpoint(1, str(Path(tmp) / "a.txt"), "old\n", "new\n", True)
-            loaded = harness.get_checkpoint(checkpoint_id)
-            self.assertEqual(loaded["previous_content"], "old\n")
-            restaged = harness.stage_change(1, str(Path(tmp) / "a.txt"), "new\n", "newer\n")
-            self.assertEqual(restaged["original_content"], "old\n")
-            self.assertEqual(restaged["proposed_content"], "newer\n")
+                harness = HarnessDatabase(db)
+                change = harness.stage_change(1, str(Path(tmp) / "a.txt"), "old\n", "new\n")
+                self.assertEqual(change["status"], "pending")
+                checkpoint_id = harness.add_checkpoint(1, str(Path(tmp) / "a.txt"), "old\n", "new\n", True)
+                loaded = harness.get_checkpoint(checkpoint_id)
+                self.assertEqual(loaded["previous_content"], "old\n")
+                restaged = harness.stage_change(1, str(Path(tmp) / "a.txt"), "new\n", "newer\n")
+                self.assertEqual(restaged["original_content"], "old\n")
+                self.assertEqual(restaged["proposed_content"], "newer\n")
+            finally:
+                db.close()
 
 
 class AttachmentTests(unittest.TestCase):

@@ -19,6 +19,9 @@ from security import is_protected_data_path
 from terminal import is_destructive, run_command
 
 READ_ONLY_BUILTINS = frozenset({"list_dir", "read_file", "search"})
+READ_FILE_MAX_BYTES = 2_000_000
+SEARCH_FILE_MAX_BYTES = 1_000_000
+READ_SLICE_CHARS = 24000
 
 IGNORE_DIRS = {
     ".git", "__pycache__", "node_modules", ".venv", "venv", ".env",
@@ -263,6 +266,72 @@ class ToolRuntime:
             return path.read_text(encoding="utf-8", errors="replace")
         return ""
 
+    def _iter_workspace_files(self, root: Path):
+        if root.is_file():
+            yield root
+            return
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [name for name in dirnames if name not in IGNORE_DIRS and not name.startswith(".")]
+            for name in filenames:
+                if name.lower().endswith(("-shm", "-wal", "-journal")):
+                    continue
+                yield Path(dirpath) / name
+
+    def _read_line_slice(self, path: Path, start: int, end: Optional[int]) -> Dict[str, Any]:
+        key = str(path)
+        if key in self.overlay:
+            lines = self.overlay[key].splitlines()
+            total = len(lines)
+            start = max(1, start)
+            stop = total if end is None else min(total, max(start, end))
+            sliced = lines[start - 1:stop]
+            content = "\n".join(sliced)
+            truncated = False
+            if len(content) > READ_SLICE_CHARS:
+                content = content[:READ_SLICE_CHARS] + "\n[File slice truncated. Re-read with start_line/end_line for the rest.]"
+                truncated = True
+            return {
+                "content": content,
+                "start_line": start,
+                "end_line": stop,
+                "total_lines": total,
+                "truncated": truncated,
+            }
+        start = max(1, start)
+        selected: List[str] = []
+        total = 0
+        bytes_read = 0
+        truncated = False
+        with path.open("r", encoding="utf-8", errors="replace") as handle:
+            for line_no, line in enumerate(handle, start=1):
+                total = line_no
+                bytes_read += len(line.encode("utf-8", errors="replace"))
+                if line_no < start:
+                    continue
+                if end is not None and line_no > end:
+                    continue
+                if truncated:
+                    continue
+                if bytes_read > READ_FILE_MAX_BYTES and not selected:
+                    truncated = True
+                    continue
+                selected.append(line.rstrip("\n"))
+                if sum(len(item) + 1 for item in selected) > READ_SLICE_CHARS:
+                    truncated = True
+        stop = start + len(selected) - 1 if selected else start
+        if end is not None:
+            stop = min(stop, max(start, end))
+        content = "\n".join(selected)
+        if truncated and "[File slice truncated" not in content:
+            content = content[:READ_SLICE_CHARS] + "\n[File slice truncated. Re-read with start_line/end_line for the rest.]"
+        return {
+            "content": content,
+            "start_line": start,
+            "end_line": stop if selected else start,
+            "total_lines": total,
+            "truncated": truncated,
+        }
+
     def execute(self, name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
         if self.registry is not None and self.policy is not None:
             try:
@@ -343,26 +412,18 @@ class ToolRuntime:
                 "media_kind": media_kind,
                 "content": content,
             }
-        text = self.current_text(target)
-        lines = text.splitlines()
         start = int(args.get("start_line") or 1)
-        end = int(args.get("end_line") or len(lines) or 1)
-        start = max(1, start)
-        end = min(len(lines), max(start, end))
-        sliced = lines[start - 1:end]
-        content = "\n".join(sliced)
-        truncated = False
-        if len(content) > 24000:
-            content = content[:24000] + "\n[File slice truncated. Re-read with start_line/end_line for the rest.]"
-            truncated = True
+        end_raw = args.get("end_line")
+        end = int(end_raw) if end_raw not in (None, "") else None
+        sliced = self._read_line_slice(target, start, end)
         return {
             "ok": True,
             "path": str(target),
-            "start_line": start,
-            "end_line": end,
-            "total_lines": len(lines),
-            "content": content,
-            "truncated": truncated,
+            "start_line": sliced["start_line"],
+            "end_line": sliced["end_line"],
+            "total_lines": sliced["total_lines"],
+            "content": sliced["content"],
+            "truncated": sliced["truncated"],
         }
 
     def tool_search(self, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -374,30 +435,37 @@ class ToolRuntime:
         max_results = int(args.get("max_results") or 50)
         pattern = re.compile(query) if use_regex else None
         matches = []
-        files = [root] if root.is_file() else root.rglob("*")
-        for file_path in files:
+        for file_path in self._iter_workspace_files(root):
             if len(matches) >= max_results:
                 break
             if self.cancel is not None and self.cancel.is_set():
                 return {"ok": False, "error": "Search stopped", "matches": matches}
-            if not file_path.is_file():
-                continue
-            if any(part in IGNORE_DIRS for part in file_path.parts):
-                continue
-            if file_path.name.lower().endswith(("-shm", "-wal", "-journal")):
+            if not file_path.is_file() and str(file_path) not in self.overlay:
                 continue
             if classify_media(str(file_path)):
                 continue
             try:
-                text = self.current_text(file_path)
+                if str(file_path) in self.overlay:
+                    line_iter = enumerate(self.overlay[str(file_path)].splitlines(), start=1)
+                    for line_no, line in line_iter:
+                        hit = bool(pattern.search(line)) if pattern else query in line
+                        if hit:
+                            matches.append({"path": str(file_path), "line": line_no, "text": line[:400]})
+                            if len(matches) >= max_results:
+                                break
+                    continue
+                if file_path.stat().st_size > SEARCH_FILE_MAX_BYTES:
+                    continue
+                with file_path.open("r", encoding="utf-8", errors="replace") as handle:
+                    for line_no, line in enumerate(handle, start=1):
+                        text = line.rstrip("\n")
+                        hit = bool(pattern.search(text)) if pattern else query in text
+                        if hit:
+                            matches.append({"path": str(file_path), "line": line_no, "text": text[:400]})
+                            if len(matches) >= max_results:
+                                break
             except OSError:
                 continue
-            for line_no, line in enumerate(text.splitlines(), start=1):
-                hit = bool(pattern.search(line)) if pattern else query in line
-                if hit:
-                    matches.append({"path": str(file_path), "line": line_no, "text": line[:400]})
-                    if len(matches) >= max_results:
-                        break
         return {"ok": True, "query": query, "matches": matches}
 
     def tool_write_file(self, args: Dict[str, Any]) -> Dict[str, Any]:
