@@ -16,6 +16,8 @@ __pycache__/
 
 # SQLite Databases
 *.db
+*.db-shm
+*.db-wal
 
 # VS Code settings
 .vscode/
@@ -59,3 +61,6 @@ mcp.json
 mcp_approvals.json
 permissions.json
 ffcache*
+
+# phone chat runtime (PIN, local CA, device cookies)
+phone-data/

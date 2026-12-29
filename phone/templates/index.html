@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black">
+    <meta name="apple-mobile-web-app-title" content="CodeChat">
+    <meta name="theme-color" content="#0b1220">
+    <meta name="mobile-web-app-capable" content="yes">
+    <title>CodeChat</title>
+    <link rel="manifest" href="/manifest.webmanifest">
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
+    <link rel="apple-touch-icon-precomposed" href="/apple-touch-icon.png">
+    <link rel="icon" sizes="192x192" href="/icon-192.png">
+    <link rel="stylesheet" href="/fonts/fonts.css">
+    <link rel="stylesheet" href="/static/phone.css">
+</head>
+<body>
+    <div id="pair-screen" class="pair-screen">
+        <img class="brand-icon" src="/apple-touch-icon.png" alt="">
+        <h1>CodeChat</h1>
+        <p>Enter the PIN shown on your PC.</p>
+        <form id="pair-form" class="pin-form">
+            <input id="pin-input" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]*" aria-label="PIN">
+            <button type="submit" class="primary-btn">Unlock</button>
+        </form>
+        <p id="pair-error" class="error-text" hidden></p>
+    </div>
+
+    <aside id="drawer" class="drawer" hidden>
+        <div class="drawer-head">
+            <strong>Phone chats</strong>
+            <div class="drawer-actions">
+                <button type="button" id="new-chat-btn" class="text-btn">New</button>
+                <button type="button" id="close-drawer-btn" class="text-btn">Done</button>
+            </div>
+        </div>
+        <div id="chat-list" class="chat-list"></div>
+    </aside>
+    <div id="drawer-backdrop" class="drawer-backdrop" hidden></div>
+
+    <div id="app-shell" class="app-shell" hidden>
+        <header class="topbar">
+            <button type="button" id="menu-btn" class="icon-btn" aria-label="Chats">☰</button>
+            <div class="topbar-title">
+                <strong id="chat-title">CodeChat</strong>
+                <span id="model-status">Local model</span>
+            </div>
+            <button type="button" id="speak-toggle" class="icon-btn" aria-pressed="true" aria-label="Spoken replies">🔊</button>
+        </header>
+
+        <main id="thread" class="thread">
+            <div id="empty-state" class="empty-state">
+                <img class="brand-icon" src="/apple-touch-icon.png" alt="">
+                <h2>Ask anything</h2>
+                <p>Type, talk, or send a photo. The model stays on your PC.</p>
+            </div>
+        </main>
+
+        <div id="photo-preview" class="photo-preview" hidden>
+            <img id="photo-preview-img" alt="Selected photo">
+            <button type="button" id="clear-photo" class="text-btn">Remove</button>
+        </div>
+
+        <form id="composer" class="composer">
+            <input id="image-input" type="file" accept="image/*" capture="environment" hidden>
+            <button type="button" id="photo-btn" class="icon-btn" aria-label="Photo">📷</button>
+            <button type="button" id="mic-btn" class="icon-btn mic-btn" aria-label="Talk">🎙️</button>
+            <textarea id="prompt" rows="1" placeholder="Message" enterkeyhint="send"></textarea>
+            <button type="submit" id="send-btn" class="send-btn" aria-label="Send">↑</button>
+            <button type="button" id="stop-btn" class="send-btn stop-btn" hidden aria-label="Stop">■</button>
+        </form>
+        <p id="live-status" class="live-status" hidden></p>
+    </div>
+
+    <audio id="reply-audio" hidden></audio>
+    <script src="/vendor/marked/marked.min.js"></script>
+    <script src="/vendor/dompurify/purify.min.js"></script>
+    <script src="/static/phone.js"></script>
+</body>
+</html>

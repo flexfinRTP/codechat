@@ -12,7 +12,7 @@ python -m venv venv
 powershell -ExecutionPolicy Bypass -File .\install.ps1 -LocalOnly
 
 # Offline bundle (current platform wheels + optional model files)
-.\venv\Scripts\python.exe build_offline_bundle.py --output .\offline-bundle --local-only --model D:\models\model.gguf --mmproj D:\models\mmproj.gguf --llama-dir D:\llm\llama.cpp
+.\venv\Scripts\python.exe build_offline_bundle.py --output .\offline-bundle --local-only --model .\llm\models\model.gguf --mmproj .\llm\models\mmproj.gguf --llama-dir .\llm\llama.cpp
 .\venv\Scripts\python.exe install.py --from-bundle .\offline-bundle --offline --wheelhouse .\offline-bundle\wheelhouse --local-only
 
 # Start the saved local model

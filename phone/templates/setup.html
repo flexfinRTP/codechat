@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta name="theme-color" content="#0b1220">
+    <title>CodeChat Phone setup</title>
+    <link rel="stylesheet" href="/static/phone.css">
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+</head>
+<body class="setup-body">
+    <main class="setup-card">
+        <img class="brand-icon" src="/apple-touch-icon.png" alt="">
+        <h1>CodeChat Phone</h1>
+        <p class="lede">Install the local certificate once, then open the chat page and add it to your Home Screen.</p>
+        <a class="primary-btn" href="/ca.crt">Download certificate</a>
+        <ol class="setup-steps">
+            <li>If Safari says the connection is not private, tap Show Details, then visit this website.</li>
+            <li>Download the certificate on this phone.</li>
+            <li>On iPhone: Settings → Profile Downloaded → Install. Then Settings → General → About → Certificate Trust Settings → enable full trust.</li>
+            <li>On Android: open the downloaded file and install it as a CA certificate.</li>
+            <li>Open the HTTPS chat address shown on the PC, enter the PIN, then Add to Home Screen.</li>
+        </ol>
+        <p class="fine-print">This certificate stays on your PC and your phones. Chat, photos, and voice never leave the local network.</p>
+    </main>
+</body>
+</html>

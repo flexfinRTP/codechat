@@ -16,7 +16,7 @@ On Windows, double-click `CodeChat.exe`.
 
 CodeChat opens its own window. If the local model is not running yet, CodeChat starts it for you. Chat history and uploads stay in the same folder as the exe.
 
-You can keep `CodeChat.exe` in this project folder. On this PC, the model files and `llama-server` already live in `D:\llm`. CodeChat looks for that folder when it starts.
+You can keep `CodeChat.exe` in this project folder. CodeChat looks for the model files and `llama-server` in the local `llm` folder when it starts.
 
 From a source checkout, double-click `start-codechat.bat`, or use the CodeChat desktop shortcut. Those start the local model, start CodeChat, and open the same program window. On macOS use `CodeChat.app` or `bash ./start-codechat.sh`. On Linux use the `CodeChat` program or `bash ./start-codechat.sh`.
 
@@ -24,16 +24,15 @@ From a source checkout, double-click `start-codechat.bat`, or use the CodeChat d
 
 - A Windows PC for the one-click `CodeChat.exe` path. macOS uses `CodeChat.app`. Linux uses the `CodeChat` program
 - The local model files (Ornith and Qwen4) and `llama-server`
-- On this PC, those files are already in `D:\llm`
 
 CodeChat finds the model folder in this order:
 
 1. The `LLM_ROOT` setting, if you set one
 2. An `llm` folder next to the app
-3. `D:\llm` on Windows
+3. A Windows `llm` folder on the local model drive, if that folder exists
 4. A folder named `llm` in your user home
 
-If the model cannot start, CodeChat still opens and shows a message. Check that `D:\llm` holds `llama-server` and the GGUF model files.
+If the model cannot start, CodeChat still opens and shows a message. Check that the model folder holds `llama-server` and the GGUF model files.
 
 ## Your first chat
 

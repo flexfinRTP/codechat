@@ -14,9 +14,9 @@ That is the whole start. There is no installer for this portable app.
 
 What happens next: CodeChat opens its own window. If the local model is idle, CodeChat starts it. Your chats and uploads stay next to the exe.
 
-On this PC, the model files and `llama-server` already live in `D:\llm`. CodeChat looks there when it starts. `llama-server` is the small local program that runs the model.
+CodeChat looks for the model files and `llama-server` in the local `llm` folder when it starts. `llama-server` is the small local program that runs the model.
 
-If a message says the model did not start, check that `D:\llm` is still on this computer.
+If a message says the model did not start, check that the `llm` folder is still on this computer.
 
 ## Your first chat
 
@@ -108,7 +108,7 @@ Use an offline bundle when the PC should install with networking turned off.
 On a computer that can download packages, build the bundle:
 
 ```powershell
-.\venv\Scripts\python.exe build_offline_bundle.py --output .\offline-bundle --local-only --model D:\llm\models\ornith-1.5-9b-uncensored\Ornith-1.5-9B-Uncensored-Q4_K_M.gguf --mmproj D:\llm\models\ornith-1.5-9b-uncensored\mmproj-Ornith-1.5-9B-BF16.gguf --llama-dir D:\llm\llama.cpp
+.\venv\Scripts\python.exe build_offline_bundle.py --output .\offline-bundle --local-only --model .\llm\models\ornith-1.5-9b-uncensored\Ornith-1.5-9B-Uncensored-Q4_K_M.gguf --mmproj .\llm\models\ornith-1.5-9b-uncensored\mmproj-Ornith-1.5-9B-BF16.gguf --llama-dir .\llm\llama.cpp
 ```
 
 Copy the `offline-bundle` folder to the other PC. Then install:
@@ -122,7 +122,7 @@ What happens next: the installer checks each file against `manifest.json`. Model
 ## If you get stuck
 
 - Double-click `CodeChat.exe` again. A second start reuses a window that is already running.
-- Confirm `D:\llm` holds the model files and `llama-server`.
+- Confirm the `llm` folder holds the model files and `llama-server`.
 - Read [README.md](../README.md) for features, and [COMMANDS.md](../COMMANDS.md) for copy-paste commands.
 
 You can take this one step at a time. Start with the double-click. Then pick a folder. Then send one short message.

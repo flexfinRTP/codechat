@@ -106,7 +106,7 @@
 
 ### Fixed
 - **Frozen assets**: Templates and static files load from the PyInstaller bundle
-- **LLM_ROOT**: The model folder resolves from the environment, a local `llm` folder, `D:\llm`, or `~/llm`
+- **LLM_ROOT**: The model folder resolves from the environment, a local `llm` folder, a Windows model drive, or `~/llm`
 
 ## [2026-12-24] - Long-running agent plans
 

@@ -2,31 +2,31 @@
   {
     "id": "markdown-image",
     "input": "Here is the screenshot:\n\n![Login screen](assets/login.png)",
-    "workspace": "C:\\\\Appdev\\\\codechat",
+    "workspace": ".",
     "must_include": ["chat-image", "Login screen", "/workspace-media"]
   },
   {
     "id": "markdown-video",
     "input": "Playback:\n\n![Demo clip](media/demo.mp4)",
-    "workspace": "C:\\\\Appdev\\\\codechat",
+    "workspace": ".",
     "must_include": ["chat-video", "Demo clip", "controls"]
   },
   {
     "id": "markdown-audio",
     "input": "![Narration](audio/intro.mp3)",
-    "workspace": "C:\\\\Appdev\\\\codechat",
+    "workspace": ".",
     "must_include": ["chat-audio", "Narration"]
   },
   {
     "id": "pdf-link",
     "input": "See [Spec](docs/spec.pdf) for the contract.",
-    "workspace": "C:\\\\Appdev\\\\codechat",
+    "workspace": ".",
     "must_include": ["chat-pdf-frame", "Spec"]
   },
   {
     "id": "bare-video-path",
     "input": "Recorded output:\nmedia/run.webm",
-    "workspace": "C:\\\\Appdev\\\\codechat",
+    "workspace": ".",
     "must_include": ["chat-video", "run.webm"]
   },
   {
